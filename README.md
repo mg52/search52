@@ -2,7 +2,7 @@
 
 # In-Memory Search Engine
 
-A lightweight, fast, in-memory inverted-index search engine with HTTP handlers. All data lives in memory; use `save-index` / `load-index` to write an index to disk and restore it.  
+A lightweight, fast, in-memory inverted-index search engine with HTTP handlers. 
 
 ## Features
 
@@ -10,6 +10,7 @@ A lightweight, fast, in-memory inverted-index search engine with HTTP handlers. 
 - **Prefix & fuzzy matching** — prefix map for instant completions + SymSpell for Levenshtein fuzzy suggestions  
 - **Filters** on arbitrary document fields (OR within a field, AND across fields)  
 - **HTTP API** for index creation, search, single-doc upsert/delete, bulk add  
+- **Persistance** - `save-index` / `load-index` to write an index to disk and restore it 
 - **Docker-ready** — runs as an unprivileged user  
 
 ---
@@ -18,31 +19,31 @@ A lightweight, fast, in-memory inverted-index search engine with HTTP handlers. 
 
 ### MusicBrainz 5 M HTTP load test
 
-Environment: Apple M1 Pro, darwin/arm64, Go 1.25.4, `GOMAXPROCS=10`.
+Environment: Apple M1 Pro, darwin/arm64, Go 1.27.3, `GOMAXPROCS=10`.
 
-Dataset: 5 000 000 MusicBrainz documents. Result size: 100. Hard-coded prefix map cap: 5 000. Multi-term last-token prefix expansion is adaptive: 100 completions for 1-2 chars, 60 for 3-5 chars, and 50 after that. Query vocabulary: all unique tokens extracted from the same indexed text fields. Single-term queries are 65% exact, 25% prefix, 10% misspelled; multi-term queries use 2-4 tokens, 10% have one misspelled token, and the last token is prefix-truncated 25% of the time. `-mode-mix balanced` sends equal traffic to Single/NoFilter, Single/Filter, Multi/NoFilter, and Multi/Filter.
+Dataset: 5 000 000 unique English studio-recording MusicBrainz documents (`id` as random UUID, `artist`, `album`, `song`, `year`). Result size: 100. Prefix map cap: 64 terms per prefix (`MaxPrefixTerms` default). Multi-term last-token prefix expansion is adaptive: 50 completions for 1-2 chars, 40 for 3-5 chars, and 30 after that. Query vocabulary: all unique tokens extracted from the same indexed text fields. Single-term queries are 65% prefix, 20% exact, 15% misspelled; multi-term queries use 2-4 tokens, 10% have one misspelled token, and the last token is prefix-truncated 25% of the time. `-mode-mix balanced` sends equal traffic to Single/NoFilter, Single/Filter, Multi/NoFilter, and Multi/Filter.
 
 Index/load summary:
 
 | Metric | Value |
 |---|---:|
 | Documents indexed | 5 000 000 |
-| JSON file size | 585 MB |
-| Vocabulary size | All unique tokens from `title`, `artist`, `album` |
+| JSON file size | 754 MB |
+| Vocabulary size | All unique tokens from `song`, `artist`, `album` (862 386) |
 | Filtered field | `year` |
-| Total index time | 94.85 s |
+| Total index time | 35.4 s |
 
 HTTP load-test results:
 
-100 000 queries (25 000 per mode) were sent by 16 workers in 1m3.425s of wall time (1576.7 RPS overall, 394.2 RPS per mode).
+100 000 queries (25 000 per mode) were sent by 16 workers in 18.071s of wall time (5533.6 RPS overall, 1383.4 RPS per mode). Server RSS after indexing was ~8.7 GB.
 
 | Scope | avg | p50 | p95 | p99 |
 |---|---:|---:|---:|---:|
-| Overall | 10.12ms | 4.62ms | 32.03ms | 90.71ms |
-| Single / NoFilter | 7.96ms | 4.30ms | 24.96ms | 54.66ms |
-| Single / Filter | 7.70ms | 3.51ms | 24.38ms | 60.46ms |
-| Multi / NoFilter | 16.89ms | 6.60ms | 58.06ms | 177.62ms |
-| Multi / Filter | 7.94ms | 4.24ms | 26.09ms | 53.91ms |
+| Overall | 2.87ms | 1.19ms | 8.52ms | 24.87ms |
+| Single / NoFilter | 1.99ms | 1.07ms | 6.62ms | 14.81ms |
+| Single / Filter | 2.04ms | 1.05ms | 6.99ms | 15.59ms |
+| Multi / NoFilter | 5.53ms | 1.65ms | 16.71ms | 70.20ms |
+| Multi / Filter | 1.92ms | 1.09ms | 6.18ms | 13.26ms |
 
 ### In-process benchmark
 
@@ -137,7 +138,7 @@ What is *not* cleaned up eagerly are the old version's entries in the inverted i
 
 At index time, every new term seeds two auxiliary structures:
 
-- **`Prefix map[string][]string`** — maps every prefix of a term to a hard-coded list of up to 5 000 completions. Lookup is a single map read — O(1). At query time the first 3 completions are used for single-term prefix search. Multi-term search uses an adaptive prefix count for the last token: 100 completions for 1-2 chars, 60 for 3-5 chars, and 50 after that.
+- **`Prefix map[string][]string`** — maps every prefix of a term to a list of up to 64 completions (`MaxPrefixTerms`, env `SEARCH52_MAX_PREFIX_TERMS`), filled in term insertion order. Lookup is a single map read — O(1). At query time the first 3 completions are used for single-term prefix search. Multi-term search uses an adaptive prefix count for the last token: 50 completions for 1-2 chars, 40 for 3-5 chars, and 30 after that.
 - **`SymSpell`** — a Levenshtein-distance index used for fuzzy suggestions when the query token has no prefix candidates (i.e. it is not a known prefix of any indexed term). Only terms with length ≥ 4 are added to SymSpell to avoid noise from very short tokens.
 
 Single-term search includes the exact term when it exists, then adds prefix candidates (up to 3). If there are no prefix candidates and no exact term, it falls back to SymSpell suggestions. Multi-term search applies exact + fuzzy expansion on all-but-last tokens, and exact + adaptive prefix expansion on the last token (the partially-typed word).
