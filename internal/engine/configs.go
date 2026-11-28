@@ -6,23 +6,34 @@ import (
 )
 
 var (
-	// MaxPrefixTerms caps how many terms are stored per prefix key. Search reads
-	// at most SingleTermMaxPrefixTokens (single-term) or multiTermPrefixLimit
-	// (multi-term, ≤50) entries from a bucket, so anything stored beyond the
-	// largest of those limits is unreachable and only costs memory. Raise this
-	// (SEARCH52_MAX_PREFIX_TERMS) if you raise those consumer limits past 64.
-	MaxPrefixTerms            = 64
+	// MaxPrefixTerms caps how many terms are stored per prefix key (first seen
+	// wins). At query time the whole bucket is ranked by document frequency;
+	// single-term search keeps the top SingleTermMaxPrefixTokens, multi-term
+	// search the top MultiTermMaxPrefixTokens for the last token.
+	MaxPrefixTerms = 200
+	// MaxFuzzyTerms caps how many SymSpell candidates are collected per query
+	// token before they are ranked by document frequency; single-term search
+	// keeps the top SingleTermMaxFuzzyTokens, multi-term keeps all of them.
+	MaxFuzzyTerms             = 30
 	ExactMatchBoost           = 10
 	SingleTermMaxPrefixTokens = 3
 	SingleTermMaxFuzzyTokens  = 2
-	SingleTermSkipWholeScan   = false
-	MultiTermSkipWholeScan    = false
+	// MultiTermMaxPrefixTokens caps the ranked completions used for the last
+	// token of a multi-term query; each one is probed per scanned document.
+	MultiTermMaxPrefixTokens = 50
+	SingleTermSkipWholeScan  = false
+	MultiTermSkipWholeScan   = false
 )
 
 func init() {
 	if v := os.Getenv("SEARCH52_MAX_PREFIX_TERMS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			MaxPrefixTerms = n
+		}
+	}
+	if v := os.Getenv("SEARCH52_MAX_FUZZY_TERMS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			MaxFuzzyTerms = n
 		}
 	}
 	if v := os.Getenv("SEARCH52_EXACT_MATCH_BOOST"); v != "" {
@@ -40,32 +51,15 @@ func init() {
 			SingleTermMaxFuzzyTokens = n
 		}
 	}
+	if v := os.Getenv("SEARCH52_MULTI_TERM_MAX_PREFIX_TOKENS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			MultiTermMaxPrefixTokens = n
+		}
+	}
 	if v := os.Getenv("SEARCH52_SINGLE_TERM_SKIP_WHOLE_SCAN"); v != "" {
 		SingleTermSkipWholeScan = v == "true" || v == "1"
 	}
 	if v := os.Getenv("SEARCH52_MULTI_TERM_SKIP_WHOLE_SCAN"); v != "" {
 		MultiTermSkipWholeScan = v == "true" || v == "1"
-	}
-}
-
-func multiTermPrefixLimit(prefix string) int {
-	switch {
-	case len(prefix) <= 2:
-		return 50
-	case len(prefix) <= 5:
-		return 40
-	default:
-		return 30
-	}
-}
-
-func fuzzyLimitForQuery(fuzzy string) int {
-	switch {
-	case len(fuzzy) <= 4:
-		return 30
-	case len(fuzzy) <= 6:
-		return 20
-	default:
-		return 10
 	}
 }

@@ -17,59 +17,27 @@ A lightweight, fast, in-memory inverted-index search engine with HTTP handlers.
 
 ## Benchmarks
 
-### MusicBrainz 5 M HTTP load test
+Both take only the dataset path; all other settings are variables at the top of each file. Queries are 65 % exact, 25 % prefix, 10 % fuzzy; multi-term queries use 2–4 words from one real document.
 
-Environment: Apple M1 Pro, darwin/arm64, Go 1.27.3, `GOMAXPROCS=10`.
+- **Data:** 5 M MusicBrainz docs; fields `song`, `artist`, `album`; filter `year`; result size 100
+- **Env:** Apple M1 Pro, Go 1.27.3, `GOMAXPROCS=10`
 
-Dataset: 5 000 000 unique English studio-recording MusicBrainz documents (`id` as random UUID, `artist`, `album`, `song`, `year`). Result size: 100. Prefix map cap: 64 terms per prefix (`MaxPrefixTerms` default). Multi-term last-token prefix expansion is adaptive: 50 completions for 1-2 chars, 40 for 3-5 chars, and 30 after that. Query vocabulary: all unique tokens extracted from the same indexed text fields. Single-term queries are 65% prefix, 20% exact, 15% misspelled; multi-term queries use 2-4 tokens, 10% have one misspelled token, and the last token is prefix-truncated 25% of the time. `-mode-mix balanced` sends equal traffic to Single/NoFilter, Single/Filter, Multi/NoFilter, and Multi/Filter.
+100 000 HTTP requests from 16 workers, spread evenly over the four modes: 4 724 RPS. Index time 44.4 s.
 
-Index/load summary:
-
-| Metric | Value |
-|---|---:|
-| Documents indexed | 5 000 000 |
-| JSON file size | 754 MB |
-| Vocabulary size | All unique tokens from `song`, `artist`, `album` (862 386) |
-| Filtered field | `year` |
-| Total index time | 35.4 s |
-
-HTTP load-test results:
-
-100 000 queries (25 000 per mode) were sent by 16 workers in 18.071s of wall time (5533.6 RPS overall, 1383.4 RPS per mode). Server RSS after indexing was ~8.7 GB.
-
-| Scope | avg | p50 | p95 | p99 |
+| Mode | avg | p50 | p95 | p99 |
 |---|---:|---:|---:|---:|
-| Overall | 2.87ms | 1.19ms | 8.52ms | 24.87ms |
-| Single / NoFilter | 1.99ms | 1.07ms | 6.62ms | 14.81ms |
-| Single / Filter | 2.04ms | 1.05ms | 6.99ms | 15.59ms |
-| Multi / NoFilter | 5.53ms | 1.65ms | 16.71ms | 70.20ms |
-| Multi / Filter | 1.92ms | 1.09ms | 6.18ms | 13.26ms |
+| Overall           | 3.32 ms | 1.18 ms |  8.38 ms |  27.48 ms |
+| Single / NoFilter | 1.80 ms | 0.98 ms |  6.06 ms |  13.29 ms |
+| Single / Filter   | 1.94 ms | 1.03 ms |  6.59 ms |  13.86 ms |
+| Multi / NoFilter  | 7.57 ms | 1.63 ms | 19.60 ms | 111.46 ms |
+| Multi / Filter    | 1.96 ms | 1.17 ms |  5.94 ms |  12.91 ms |
 
-### In-process benchmark
 
-This benchmark runs entirely inside the Go process: it loads a JSON dataset, builds the engine in memory, warms up query paths, and measures search latency without HTTP/network overhead.
+```bash
+go run ./cmd/bench/http data/musicbrainz_5m.json        # HTTP; needs a running service (ADMINKEY=bench-key)
+go run ./cmd/bench/inprocess data/musicbrainz_5m.json   # engine.Search, no HTTP
+```
 
-#### 1 M docs — heap delta ~800 MB
-
-| Mode | avg | p50 | p99 | B/op | allocs/op |
-|---|---:|---:|---:|---:|---:|
-| SingleTerm / NoFilter | 29.4 µs | 21.2 µs |  88.9 µs | 14 136 | 10 |
-| SingleTerm / Filter   |  8.8 µs |  6.6 µs |  26.1 µs |  3 457 | 13 |
-| MultiTerm  / NoFilter | 16.6 µs | 12.9 µs |  73.2 µs |  2 831 | 25 |
-| MultiTerm  / Filter   | 12.7 µs | 12.1 µs |  32.8 µs |  2 862 | 27 |
-
-#### 5 M docs — heap delta ~2 773 MB
-
-| Mode | avg | p50 | p99 | B/op | allocs/op |
-|---|---:|---:|---:|---:|---:|
-| SingleTerm / NoFilter | 67.7 µs | 40.4 µs | 318.6 µs | 14 148 | 10 |
-| SingleTerm / Filter   | 53.3 µs | 36.5 µs | 230.7 µs |  6 715 | 13 |
-| MultiTerm  / NoFilter | 82.0 µs | 41.8 µs | 594.6 µs |  3 472 | 25 |
-| MultiTerm  / Filter   | 46.9 µs | 43.0 µs | 173.9 µs |  3 492 | 27 |
-
-Filter queries are faster than no-filter equivalents because the bitset pre-prunes the candidate set before the posting-list scan.
-
-Bench tooling documentation lives in [cmd/bench/README.md](cmd/bench/README.md)
 
 ---
 
@@ -138,10 +106,10 @@ What is *not* cleaned up eagerly are the old version's entries in the inverted i
 
 At index time, every new term seeds two auxiliary structures:
 
-- **`Prefix map[string][]string`** — maps every prefix of a term to a list of up to 64 completions (`MaxPrefixTerms`, env `SEARCH52_MAX_PREFIX_TERMS`), filled in term insertion order. Lookup is a single map read — O(1). At query time the first 3 completions are used for single-term prefix search. Multi-term search uses an adaptive prefix count for the last token: 50 completions for 1-2 chars, 40 for 3-5 chars, and 30 after that.
-- **`SymSpell`** — a Levenshtein-distance index used for fuzzy suggestions when the query token has no prefix candidates (i.e. it is not a known prefix of any indexed term). Only terms with length ≥ 4 are added to SymSpell to avoid noise from very short tokens.
+- **`Prefix map[string][]string`** — maps every prefix of a term to a list of up to 200 completions (`MaxPrefixTerms`, env `SEARCH52_MAX_PREFIX_TERMS`), filled in term insertion order. Lookup is a single map read — O(1). At query time the bucket is ranked by document frequency (most common first, ties alphabetical): single-term search keeps the top 3 (`SEARCH52_SINGLE_TERM_MAX_PREFIX_TOKENS`), multi-term search keeps the top 50 for the last token (`SEARCH52_MULTI_TERM_MAX_PREFIX_TOKENS`).
+- **`SymSpell`** — a symmetric-delete index (one deletion on each side) used for fuzzy suggestions when the query token has no prefix candidates (i.e. it is not a known prefix of any indexed term). Only terms with length ≥ 4 are added to SymSpell to avoid noise from very short tokens. It catches every edit-distance-1 typo (insert, delete, substitute) plus adjacent transpositions, but it is **not** strictly Levenshtein ≤ 1: two words that share a single-deletion variant also match even when their real distance is 2 (e.g. `bcd` → `abc`, both reduce to `bc`).
 
-Single-term search includes the exact term when it exists, then adds prefix candidates (up to 3). If there are no prefix candidates and no exact term, it falls back to SymSpell suggestions. Multi-term search applies exact + fuzzy expansion on all-but-last tokens, and exact + adaptive prefix expansion on the last token (the partially-typed word).
+Single-term search includes the exact term when it exists, then adds prefix candidates (up to 3). If there are no prefix candidates and no exact term, it falls back to SymSpell suggestions. Fuzzy candidates are ranked at query time by document frequency (most common term first, ties alphabetical) before the per-query cap is applied. Up to 30 candidates are collected per token (`MaxFuzzyTerms`, env `SEARCH52_MAX_FUZZY_TERMS`); single-term search keeps the top 2 (`SEARCH52_SINGLE_TERM_MAX_FUZZY_TOKENS`), multi-term search keeps all of them. Multi-term search applies exact + fuzzy expansion on all-but-last tokens, and exact + adaptive prefix expansion on the last token (the partially-typed word).
 
 ### 4. Bitset Filters
 
@@ -182,7 +150,7 @@ The heap operations (`heapPushHit`, `heapReplaceTop`, `siftDownHit`) are inlined
 The engine uses a single `sync.RWMutex` plus a lock-free `termSet`:
 
 - All search paths hold **`RLock`** — unlimited concurrent readers, no blocking between searches.
-- Index writes (`InsertDocs`, `BuildDocumentIndex`, `AddOrUpdateDocument`) hold **`Lock`** — exclusive, blocks new readers until the write completes.
+- Index writes (`Index`, `AddOrUpdateDocument`, `DeleteDocument`) hold **`Lock`** — exclusive, blocks new readers until the write completes.
 - **`termSet sync.Map`** — a lock-free set of every indexed term. `SingleTermSearch` and `MultiTermSearch` check exact-term existence here before acquiring `RLock`, avoiding a mutex round-trip for the common case.
 
 `SingleTermSearchLoop` and `MultiTermSearchLoop` acquire `RLock` **once at the top** and hold it across both filter resolution and the posting-map scan:

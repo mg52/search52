@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,13 +20,26 @@ import (
 )
 
 type ReturnedDocument struct {
-	ID    string
-	Data  map[string]interface{}
-	Score int
+	ID    string                 `json:"id"`
+	Data  map[string]interface{} `json:"data"`
+	Score int                    `json:"score"`
 }
 
 type SearchResult struct {
-	Docs []ReturnedDocument
+	Docs []ReturnedDocument `json:"docs"`
+}
+
+// ValueString formats an id or filter value. Floats (what encoding/json yields
+// for every number) are printed without exponent, so 1000000 stays "1000000"
+// instead of "%v"'s "1e+06".
+func ValueString(v interface{}) string {
+	switch n := v.(type) {
+	case float64:
+		return strconv.FormatFloat(n, 'f', -1, 64)
+	case float32:
+		return strconv.FormatFloat(float64(n), 'f', -1, 32)
+	}
+	return fmt.Sprintf("%v", v)
 }
 
 var ErrSearchCanceled = errors.New("search canceled")
@@ -154,71 +168,41 @@ func (se *SearchEngine) ExportDocuments() []map[string]interface{} {
 
 // -------------------- Indexing --------------------
 
-// Index performs a full (re)index pass for the provided docs and logs timings.
-func (se *SearchEngine) Index(docs []map[string]interface{}) {
-	slog.Info("InsertDocs starting")
+// Index upserts docs one by one. Docs without a valid id are skipped. Returns
+// how many docs were indexed. Each doc is stored and indexed under one lock, so
+// duplicate ids in a batch (or a concurrent upsert) can never attach one
+// version's terms to another version.
+func (se *SearchEngine) Index(docs []map[string]interface{}) int {
 	start := time.Now()
-	se.InsertDocs(docs)
-	slog.Info("InsertDocs done", "duration", time.Since(start))
-
-	slog.Info("BuildDocumentIndex starting")
-	start = time.Now()
-	se.BuildDocumentIndex(docs)
-	slog.Info("BuildDocumentIndex done", "duration", time.Since(start))
-
-	slog.Info("SortSymspellByFrequency starting")
-	start = time.Now()
-	se.SortSymspellByFrequency()
-	slog.Info("SortSymspellByFrequency done", "duration", time.Since(start))
-}
-
-// SortSymspellByFrequency orders the SymSpell delete buckets by descending term
-// frequency so fuzzy corrections surface the most common candidates first. It
-// runs as the finalize step of a bulk index, under the write lock — fine for
-// an admin operation.
-func (se *SearchEngine) SortSymspellByFrequency() {
-	se.mu.Lock()
-	defer se.mu.Unlock()
-	se.Symspell.SortByFrequency(func(w string) int { return len(se.DataMap[w]) })
-}
-
-// InsertDocs materializes raw documents into the Documents store without reindexing.
-func (se *SearchEngine) InsertDocs(docs []map[string]interface{}) {
+	added := 0
 	for i, doc := range docs {
-		if i%100_000 == 0 || i == len(docs)-1 {
-			slog.Info("InsertDocs", "doc", i)
+		if i%100_000 == 0 {
+			slog.Info("Index", "doc", i)
 		}
-
-		rawID, ok := doc["id"]
-		if !ok || rawID == nil {
-			continue
+		if se.AddOrUpdateDocument(doc) == nil {
+			added++
 		}
-		extID := fmt.Sprintf("%v", rawID)
-		if extID == "" || extID == "<nil>" {
-			continue
-		}
-
-		se.mu.Lock()
-
-		if oldInternal, exists := se.ExternalToInternal[extID]; exists {
-			se.DocDeleted[oldInternal] = true
-			delete(se.Documents, oldInternal)
-			delete(se.InternalToExternal, oldInternal)
-		}
-
-		internal := se.nextInternalID
-		se.nextInternalID++
-
-		se.ExternalToInternal[extID] = internal
-		se.InternalToExternal[internal] = extID
-
-		se.Documents[internal] = make(map[string]interface{}, len(doc))
-		for k, v := range doc {
-			se.Documents[internal][k] = v
-		}
-
-		se.mu.Unlock()
 	}
+	slog.Info("Index done", "added", added, "duration", time.Since(start))
+	return added
+}
+
+// topByFreqLocked returns up to n of words, most frequent term first (ties
+// alphabetical). It sorts a copy, so stored Prefix buckets are never reordered.
+// Caller must hold se.mu.RLock.
+func (se *SearchEngine) topByFreqLocked(words []string, n int) []string {
+	out := append([]string(nil), words...)
+	sort.Slice(out, func(i, j int) bool {
+		fi, fj := len(se.DataMap[out[i]]), len(se.DataMap[out[j]])
+		if fi != fj {
+			return fi > fj
+		}
+		return out[i] < out[j]
+	})
+	if len(out) > n {
+		out = out[:n]
+	}
+	return out
 }
 
 // indexTokenLocked adds term -> id to DataMap, Symspell, and Prefix map.
@@ -245,52 +229,6 @@ func (se *SearchEngine) indexTokenLocked(term string, id uint32, score int) {
 	docMap[id] += score
 }
 
-// BuildDocumentIndex tokenizes index fields and updates the inverted index and filters.
-// All tokens for a document are written under a single lock acquisition.
-func (se *SearchEngine) BuildDocumentIndex(docs []map[string]interface{}) {
-	for i, doc := range docs {
-		if i%100_000 == 0 || i == len(docs)-1 {
-			slog.Info("BuildDocumentIndex", "doc", i)
-		}
-
-		rawID, ok := doc["id"]
-		if !ok || rawID == nil {
-			continue
-		}
-		extID := fmt.Sprintf("%v", rawID)
-		if extID == "" || extID == "<nil>" {
-			continue
-		}
-
-		se.mu.RLock()
-		internal, ok := se.ExternalToInternal[extID]
-		indexFields := se.IndexFields
-		fieldWeights := se.FieldWeights
-		filters := se.Filters
-		se.mu.RUnlock()
-
-		if !ok {
-			continue
-		}
-
-		localScores := weightedTokenScores(doc, indexFields, fieldWeights)
-		if len(localScores) == 0 {
-			continue
-		}
-
-		// Re-check DocDeleted under the write lock: a concurrent AddOrUpdate may
-		// have tombstoned this internalID since the RLock above.
-		se.mu.Lock()
-		if !se.DocDeleted[internal] {
-			for token, score := range localScores {
-				se.indexTokenLocked(token, internal, score)
-			}
-			se.setFilterBitsLocked(doc, internal, filters)
-		}
-		se.mu.Unlock()
-	}
-}
-
 func (se *SearchEngine) setFilterBitsLocked(doc map[string]interface{}, internalID uint32, filters map[string]bool) {
 	for field := range filters {
 		value, exists := doc[field]
@@ -305,8 +243,8 @@ func (se *SearchEngine) setFilterBitsLocked(doc map[string]interface{}, internal
 
 func filterKeys(field string, value interface{}) []string {
 	switch v := value.(type) {
-	case int, int8, int16, int32, int64, float32, float64:
-		return []string{fmt.Sprintf("%s:%v", field, v)}
+	case int, int8, int16, int32, int64, float32, float64, bool:
+		return []string{field + ":" + ValueString(v)}
 	case string:
 		if v == "" {
 			return nil
@@ -652,12 +590,12 @@ func (se *SearchEngine) ApplyFilterLocked(filters map[string][]interface{}) []ui
 
 		if len(values) == 1 {
 			// Fast path: direct reference, no copy.
-			key := fmt.Sprintf("%s:%v", field, values[0])
+			key := field + ":" + ValueString(values[0])
 			fieldBits = se.FilterBits[key]
 		} else {
 			// Multi-value OR: must build a union (allocates once).
 			for _, v := range values {
-				key := fmt.Sprintf("%s:%v", field, v)
+				key := field + ":" + ValueString(v)
 				bits := se.FilterBits[key]
 				if len(bits) == 0 {
 					continue
@@ -727,14 +665,11 @@ func (se *SearchEngine) SingleTermSearch(
 
 	se.mu.RLock()
 
-	prefixTokens := append([]string(nil), se.Prefix[query]...)
-	if len(prefixTokens) > maxPrefixTokens {
-		prefixTokens = prefixTokens[:maxPrefixTokens]
-	}
+	prefixTokens := se.topByFreqLocked(se.Prefix[query], maxPrefixTokens)
 
 	var fuzzyWords []string
 	if len(prefixTokens) == 0 && !exactExists {
-		fuzzyWords = se.Symspell.FuzzySearch(query, maxFuzzyTokens)
+		fuzzyWords = se.topByFreqLocked(se.Symspell.FuzzySearch(query, MaxFuzzyTerms), maxFuzzyTokens)
 	}
 
 	se.mu.RUnlock()
@@ -802,12 +737,7 @@ func (se *SearchEngine) MultiTermSearch(
 
 	se.mu.RLock()
 
-	maxPrefix := multiTermPrefixLimit(rawLastTerm)
-	if len(se.Prefix[rawLastTerm]) < maxPrefix {
-		maxPrefix = len(se.Prefix[rawLastTerm])
-	}
-
-	lastTermGuessArr := append([]string(nil), se.Prefix[rawLastTerm][:maxPrefix]...)
+	lastTermGuessArr := se.topByFreqLocked(se.Prefix[rawLastTerm], MultiTermMaxPrefixTokens)
 
 	for k, firstTerm := range rawFirstTerms {
 		if _, ok := se.termSet.Load().Load(firstTerm); ok {
@@ -817,7 +747,7 @@ func (se *SearchEngine) MultiTermSearch(
 			})
 		}
 
-		for _, fuzzy := range se.Symspell.FuzzySearch(firstTerm, fuzzyLimitForQuery(firstTerm)) {
+		for _, fuzzy := range se.topByFreqLocked(se.Symspell.FuzzySearch(firstTerm, MaxFuzzyTerms), MaxFuzzyTerms) {
 			// Avoid adding duplicate exact term as fuzzy result.
 			if fuzzy == firstTerm {
 				continue
@@ -871,7 +801,7 @@ func (se *SearchEngine) AddOrUpdateDocument(doc map[string]interface{}) error {
 	if !ok || rawID == nil {
 		return fmt.Errorf("doc missing id field")
 	}
-	extID := fmt.Sprintf("%v", rawID)
+	extID := ValueString(rawID)
 	if extID == "" || extID == "<nil>" {
 		return fmt.Errorf("invalid id value")
 	}
