@@ -97,7 +97,7 @@ type SearchResponse struct {
 	Query      string               `json:"query"`
 	Response   *engine.SearchResult `json:"response"`
 	Duration   string               `json:"duration"`
-	DurationMs int64                `json:"durationInMs"`
+	DurationMs int64                `json:"durationMs"`
 }
 
 // AddOrUpdateDocumentRequest is the payload for inserting/updating a single document.
@@ -311,7 +311,7 @@ func validateDocument(doc map[string]interface{}) error {
 	if !ok || rawID == nil {
 		return errors.New("document missing `id` field")
 	}
-	id := fmt.Sprintf("%v", rawID)
+	id := engine.ValueString(rawID)
 	if id == "" || id == "<nil>" {
 		return errors.New("invalid document `id`")
 	}
@@ -371,6 +371,7 @@ func (ht *HTTP) ListIndexes(w http.ResponseWriter, r *http.Request) {
 
 func (ht *HTTP) Search(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
 		errJSON(w, http.StatusMethodNotAllowed, errors.New("unsupported method"))
 		return
 	}
@@ -598,8 +599,15 @@ func (ht *HTTP) AddToIndex(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	for i, doc := range docs {
+		if err := validateDocument(doc); err != nil {
+			errJSON(w, http.StatusBadRequest, fmt.Errorf("document %d: %w", i, err))
+			return
+		}
+	}
+
 	start := time.Now()
-	sec.Index(docs)
+	added := sec.Index(docs)
 	elapsed := time.Since(start)
 
 	w.Header().Set("Content-Type", "application/json")
@@ -608,7 +616,7 @@ func (ht *HTTP) AddToIndex(w http.ResponseWriter, r *http.Request) {
 		Status:     "success",
 		StatusCode: http.StatusOK,
 		IndexName:  indexName,
-		AddedCount: len(docs),
+		AddedCount: added,
 		Duration:   elapsed.String(),
 		DurationMs: elapsed.Milliseconds(),
 		TotalDocs:  int64(sec.StoredDocumentCount()),
@@ -659,7 +667,7 @@ func (ht *HTTP) AddOrUpdateDocument(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Validate id early for response fields
-	docID := fmt.Sprintf("%v", req.Document["id"])
+	docID := engine.ValueString(req.Document["id"])
 
 	start := time.Now()
 	if err := sec.AddOrUpdateDocument(req.Document); err != nil {

@@ -39,3 +39,6 @@ go.work.sum
 *.py
 
 *.toml
+
+# E2E test dataset
+!cmd/service/testdata/e2e_products.json

@@ -507,7 +507,7 @@ loop:
 			// "big" is either absent (404) or fully loaded: never partial.
 			rr = httptest.NewRecorder()
 			h.Search(rr, httptest.NewRequest(http.MethodGet, "/search?index=big&q=common", nil))
-			if rr.Code == http.StatusOK && !strings.Contains(rr.Body.String(), `"Docs":[{`) {
+			if rr.Code == http.StatusOK && !strings.Contains(rr.Body.String(), `"docs":[{`) {
 				t.Fatalf("big index visible but empty: %s", rr.Body.String())
 			}
 			served++

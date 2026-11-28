@@ -1457,31 +1457,55 @@ func TestTermSet_Unicode(t *testing.T) {
 	}
 }
 
-// TestTermSet_BuildDocumentIndex verifies that batch indexing via
-// BuildDocumentIndex populates the termSet identically to per-doc indexing.
-func TestTermSet_BuildDocumentIndex(t *testing.T) {
+// TestTermSet_Index verifies that batch indexing via Index populates the termSet.
+func TestTermSet_Index(t *testing.T) {
 	se := newTermSetEngine()
-
-	// Pre-register external IDs so BuildDocumentIndex can resolve them.
-	se.mu.Lock()
-	se.Documents[1] = map[string]interface{}{"id": "1", "title": "Midnight Rain", "artist": "Clara"}
-	se.Documents[2] = map[string]interface{}{"id": "2", "title": "Desert Wind", "artist": "Omar"}
-	se.ExternalToInternal["1"] = 1
-	se.ExternalToInternal["2"] = 2
-	se.InternalToExternal[1] = "1"
-	se.InternalToExternal[2] = "2"
-	se.nextInternalID = 3
-	se.mu.Unlock()
-
-	se.BuildDocumentIndex([]map[string]interface{}{
+	se.Index([]map[string]interface{}{
 		{"id": "1", "title": "Midnight Rain", "artist": "Clara"},
 		{"id": "2", "title": "Desert Wind", "artist": "Omar"},
 	})
 
 	for _, term := range []string{"midnight", "rain", "clara", "desert", "wind", "omar"} {
 		if !inTermSet(se, term) {
-			t.Errorf("term %q missing from termSet after BuildDocumentIndex", term)
+			t.Errorf("term %q missing from termSet after Index", term)
 		}
+	}
+}
+
+// Duplicate ids in one batch: only the last version's terms and filters count.
+func TestIndex_DuplicateIDInBatch(t *testing.T) {
+	se := NewSearchEngine([]string{"title"}, nil, map[string]bool{"cat": true}, 10)
+	added := se.Index([]map[string]interface{}{
+		{"id": "1", "title": "apple", "cat": "x"},
+		{"id": "1", "title": "banana", "cat": "y"},
+		{"title": "no id"},
+	})
+	if added != 2 {
+		t.Fatalf("added = %d, want 2", added)
+	}
+	if r, _ := se.Search(context.Background(), "apple", nil); len(r.Docs) != 0 {
+		t.Fatalf("stale term matched: %+v", r.Docs)
+	}
+	if r, _ := se.Search(context.Background(), "banana", map[string][]interface{}{"cat": {"x"}}); len(r.Docs) != 0 {
+		t.Fatalf("stale filter matched: %+v", r.Docs)
+	}
+	if r, _ := se.Search(context.Background(), "banana", map[string][]interface{}{"cat": {"y"}}); len(r.Docs) != 1 {
+		t.Fatalf("current version missing: %+v", r.Docs)
+	}
+}
+
+// JSON numbers arrive as float64: ids and filters must not use exponent form.
+func TestNumericIDAndFilter_NoExponent(t *testing.T) {
+	se := NewSearchEngine([]string{"title"}, nil, map[string]bool{"price": true, "stock": true}, 10)
+	se.Index([]map[string]interface{}{
+		{"id": float64(12345678), "title": "laptop", "price": float64(1000000), "stock": true},
+	})
+	r, _ := se.Search(context.Background(), "laptop", map[string][]interface{}{"price": {"1000000"}, "stock": {"true"}})
+	if len(r.Docs) != 1 || r.Docs[0].ID != "12345678" {
+		t.Fatalf("got %+v", r.Docs)
+	}
+	if !se.DeleteDocument("12345678") {
+		t.Fatal("delete by plain numeric id failed")
 	}
 }
 
@@ -1647,8 +1671,10 @@ func TestFilterKeys(t *testing.T) {
 		{"int", 2020, []string{"year:2020"}},
 		{"float64", float64(2020), []string{"year:2020"}},
 		{"string slice skips empties", []string{"a", "", "b"}, []string{"year:a", "year:b"}},
-		{"interface slice", []interface{}{"a", float64(2), nil, true}, []string{"year:a", "year:2"}},
-		{"unsupported type", true, nil},
+		{"interface slice", []interface{}{"a", float64(2), nil, true}, []string{"year:a", "year:2", "year:true"}},
+		{"bool", true, []string{"year:true"}},
+		{"large float no exponent", float64(1000000), []string{"year:1000000"}},
+		{"unsupported type", map[string]int{}, nil},
 		{"nil", nil, nil},
 	}
 	for _, tt := range tests {
@@ -1677,5 +1703,72 @@ func TestExportDocuments_ActiveOnlyInInsertionOrder(t *testing.T) {
 	docs := se.ExportDocuments()
 	if len(docs) != 2 || docs[0]["id"] != "c" || docs[1]["id"] != "a" || docs[1]["name"] != "uno" {
 		t.Fatalf("unexpected export: %v", docs)
+	}
+}
+
+// Fuzzy candidates are ranked by document frequency at query time, so a
+// common word beats a rarer one inserted earlier, even when the common word
+// only became common through later single-doc upserts.
+func TestFuzzyRankedByFrequencyAtQueryTime(t *testing.T) {
+	se := NewSearchEngine([]string{"title"}, nil, nil, 10)
+	se.Index([]map[string]interface{}{{"id": "1", "title": "aplle"}}) // rare typo first
+	for i := 2; i <= 4; i++ {
+		if err := se.AddOrUpdateDocument(map[string]interface{}{"id": fmt.Sprint(i), "title": "apple"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	se.mu.RLock()
+	got := se.topByFreqLocked(se.Symspell.FuzzySearch("aple", MaxFuzzyTerms), 1)
+	se.mu.RUnlock()
+	if len(got) != 1 || got[0] != "apple" {
+		t.Fatalf("top fuzzy = %v, want [apple]", got)
+	}
+}
+
+// Prefix completions are ranked by frequency, and ranking must not reorder the
+// stored bucket.
+func TestPrefixRankedByFrequency(t *testing.T) {
+	se := NewSearchEngine([]string{"title"}, nil, nil, 10)
+	se.Index([]map[string]interface{}{
+		{"id": "1", "title": "apex"}, // inserted first, rarest
+		{"id": "2", "title": "apple"}, {"id": "3", "title": "apple"}, {"id": "4", "title": "apple"},
+		{"id": "5", "title": "apricot"}, {"id": "6", "title": "apricot"},
+	})
+	se.mu.RLock()
+	got := se.topByFreqLocked(se.Prefix["ap"], 2)
+	stored := append([]string(nil), se.Prefix["ap"]...)
+	se.mu.RUnlock()
+	if !reflect.DeepEqual(got, []string{"apple", "apricot"}) {
+		t.Fatalf("top prefix = %v, want [apple apricot]", got)
+	}
+	if !reflect.DeepEqual(stored, []string{"apex", "apple", "apricot"}) {
+		t.Fatalf("stored bucket reordered: %v", stored)
+	}
+}
+
+// Multi-term search uses only the top MultiTermMaxPrefixTokens completions of
+// the last token, ranked by frequency.
+func TestMultiTermLastTokenUsesTopNPrefix(t *testing.T) {
+	old := MultiTermMaxPrefixTokens
+	MultiTermMaxPrefixTokens = 1
+	t.Cleanup(func() { MultiTermMaxPrefixTokens = old })
+
+	se := NewSearchEngine([]string{"title"}, nil, nil, 10)
+	se.Index([]map[string]interface{}{
+		{"id": "1", "title": "red apricot"}, // inserted first, rarer
+		{"id": "2", "title": "red apple"},
+		{"id": "3", "title": "red apple"},
+	})
+	res, err := se.Search(context.Background(), "red ap", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{}
+	for _, d := range res.Docs {
+		ids = append(ids, d.ID)
+	}
+	sort.Strings(ids)
+	if !reflect.DeepEqual(ids, []string{"2", "3"}) {
+		t.Fatalf("ids = %v, want [2 3] (only top completion apple)", ids)
 	}
 }

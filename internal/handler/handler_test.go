@@ -485,6 +485,29 @@ func TestAddToIndexHandler_JSONSuccess(t *testing.T) {
 	assertEngineSearchIDs(t, mustEngineSearch(t, h.engines["idx"], "cloudy", nil), "2")
 }
 
+func TestAddToIndexHandler_RejectsInvalidDocument(t *testing.T) {
+	h := NewHTTP()
+	h.engines["idx"] = engine.NewSearchEngine([]string{"name"}, nil, nil, 10)
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	part, _ := mw.CreateFormFile("file", "docs.json")
+	part.Write([]byte(`[{"id":"1","name":"ok"},{"name":"no id"}]`))
+	mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/add-to-index?indexName=idx", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rr := httptest.NewRecorder()
+	h.AddToIndex(rr, req)
+
+	if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "document 1") {
+		t.Fatalf("expected 400 naming document 1, got %d body=%s", rr.Code, rr.Body.String())
+	}
+	if n := h.engines["idx"].StoredDocumentCount(); n != 0 {
+		t.Fatalf("nothing should be indexed on rejection, got %d docs", n)
+	}
+}
+
 func TestAddToIndexHandler_CSVSuccess(t *testing.T) {
 	h := NewHTTP()
 	h.engines["idx"] = engine.NewSearchEngine([]string{"name"}, nil, map[string]bool{"year": true}, 10)
@@ -661,13 +684,13 @@ func TestDocumentEndpoints_E2E_AddUpdateDeleteSearch(t *testing.T) {
 
 	// helper: extract returned doc IDs from /search response
 	// response shape:
-	// { "response": { "Docs": [ { "ID": "...", "Data": {...}, "Score": ... }, ... ] } }
+	// { "response": { "docs": [ { "id": "...", "data": {...}, "score": ... }, ... ] } }
 	extractIDs := func(searchResp map[string]interface{}) []string {
 		respObj, ok := searchResp["response"].(map[string]interface{})
 		if !ok {
 			return nil
 		}
-		docsAny, ok := respObj["Docs"].([]interface{})
+		docsAny, ok := respObj["docs"].([]interface{})
 		if !ok {
 			return nil
 		}
@@ -677,7 +700,7 @@ func TestDocumentEndpoints_E2E_AddUpdateDeleteSearch(t *testing.T) {
 			if m == nil {
 				continue
 			}
-			if id, ok := m["ID"].(string); ok {
+			if id, ok := m["id"].(string); ok {
 				out = append(out, id)
 			}
 		}
