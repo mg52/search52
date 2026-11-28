@@ -216,9 +216,9 @@ Single-term queries:
 
 | Type | Target Share |
 |---|---:|
-| Exact | 65% |
-| Prefix | 25% |
-| Misspelled | 10% |
+| Exact | 20% |
+| Prefix | 65% |
+| Misspelled | 15% |
 
 Prefix queries use `-prefix-min-len` and `-prefix-max-len`; by default this creates 1-10 character prefixes, so short cases like `pe` are included in the load-test pool.
 
