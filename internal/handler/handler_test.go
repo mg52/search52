@@ -793,3 +793,58 @@ func TestDocumentEndpoints_E2E_AddUpdateDeleteSearch(t *testing.T) {
 		}
 	}
 }
+
+func TestCompactIndexHandler_Errors(t *testing.T) {
+	h := NewHTTP()
+	h.engines["idx"] = engine.NewSearchEngine([]string{"name"}, nil, nil, 10)
+
+	rr := httptest.NewRecorder()
+	h.CompactIndex(rr, httptest.NewRequest(http.MethodGet, "/compact-index?indexName=idx", nil))
+	if rr.Code != http.StatusMethodNotAllowed || rr.Header().Get("Allow") != http.MethodPost {
+		t.Fatalf("GET: status %d Allow %q, want 405 POST", rr.Code, rr.Header().Get("Allow"))
+	}
+	for target, want := range map[string]int{
+		"/compact-index":                    http.StatusBadRequest,
+		"/compact-index?indexName=bad/name": http.StatusBadRequest,
+		"/compact-index?indexName=missing":  http.StatusNotFound,
+	} {
+		rr := httptest.NewRecorder()
+		h.CompactIndex(rr, httptest.NewRequest(http.MethodPost, target, nil))
+		if rr.Code != want {
+			t.Errorf("POST %s: status %d, want %d body=%s", target, rr.Code, want, rr.Body.String())
+		}
+	}
+}
+
+func TestCompactIndexHandler_Success(t *testing.T) {
+	h := NewHTTP()
+	sec := engine.NewSearchEngine([]string{"name"}, nil, nil, 10)
+	sec.Index([]map[string]interface{}{
+		{"id": "1", "name": "alpha"}, {"id": "2", "name": "beta"}, {"id": "3", "name": "gamma"},
+	})
+	sec.DeleteDocument("1")
+	_ = sec.AddOrUpdateDocument(map[string]interface{}{"id": "2", "name": "beta two"})
+	h.engines["idx"] = sec
+
+	rr := httptest.NewRecorder()
+	h.CompactIndex(rr, httptest.NewRequest(http.MethodPost, "/compact-index?indexName=idx", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status %d body=%s", rr.Code, rr.Body.String())
+	}
+	var resp CompactIndexResponse
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Status != "success" || resp.IndexName != "idx" || resp.ActiveDocs != 2 || resp.RemovedVersions != 2 || resp.Duration == "" {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+
+	rr = httptest.NewRecorder()
+	h.ListIndexes(rr, httptest.NewRequest(http.MethodGet, "/list-indexes", nil))
+	var list ListIndexesResponse
+	_ = json.NewDecoder(rr.Body).Decode(&list)
+	if len(list.Indexes) != 1 || list.Indexes[0].DeletedVersions != 0 || list.Indexes[0].ActiveDocs != 2 {
+		t.Fatalf("list-indexes after compact: %+v", list.Indexes)
+	}
+	assertEngineSearchIDs(t, mustEngineSearch(t, sec, "two", nil), "2")
+}

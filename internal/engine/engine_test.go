@@ -1772,3 +1772,33 @@ func TestMultiTermLastTokenUsesTopNPrefix(t *testing.T) {
 		t.Fatalf("ids = %v, want [2 3] (only top completion apple)", ids)
 	}
 }
+
+// A misspelled last word (neither a term nor a prefix) falls back to fuzzy;
+// a valid prefix keeps the prefix path and gets no fuzzy candidates.
+func TestMultiTermLastTokenFuzzyFallback(t *testing.T) {
+	se := NewSearchEngine([]string{"title"}, nil, nil, 10)
+	se.Index([]map[string]interface{}{
+		{"id": "1", "title": "red phone"},
+		{"id": "2", "title": "red phase"},
+		{"id": "3", "title": "red plane"},
+	})
+	ids := func(q string) []string {
+		res, err := se.Search(context.Background(), q, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := []string{}
+		for _, d := range res.Docs {
+			out = append(out, d.ID)
+		}
+		sort.Strings(out)
+		return out
+	}
+	if got := ids("red phnoe"); !reflect.DeepEqual(got, []string{"1"}) {
+		t.Fatalf("typo last word: ids = %v, want [1]", got)
+	}
+	// "pha" is a prefix of "phase": prefix path only, so phone/plane stay out.
+	if got := ids("red pha"); !reflect.DeepEqual(got, []string{"2"}) {
+		t.Fatalf("prefix last word: ids = %v, want [2]", got)
+	}
+}

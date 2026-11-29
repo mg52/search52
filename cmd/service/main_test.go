@@ -135,7 +135,7 @@ func TestRemovedRoutesReturn404(t *testing.T) {
 	prefixes := map[string]string{"api": "", "admin": "/api"}
 
 	for name, mux := range muxes {
-		for _, route := range []string{"/save-controller", "/load-controller", "/compact-index", "/update-prefix", "/update-prefix-and-fuzzy"} {
+		for _, route := range []string{"/save-controller", "/load-controller", "/update-prefix", "/update-prefix-and-fuzzy"} {
 			req := httptest.NewRequest(http.MethodPost, prefixes[name]+route, strings.NewReader(`{"indexName":"x"}`))
 			req.Header.Set("X-Admin-Key", "secret")
 			rec := httptest.NewRecorder()
@@ -151,7 +151,7 @@ func TestAPIMuxRequiresAdminKeyAndAllowsPublicRoutes(t *testing.T) {
 	t.Setenv("ADMINKEY", "secret")
 	mux := newAPIMux(handler.NewHTTP())
 
-	for _, path := range []string{"/create-index", "/add-to-index?indexName=x", "/document?indexName=x", "/save-index?indexName=x", "/load-index?indexName=x", "/delete-index?indexName=x"} {
+	for _, path := range []string{"/create-index", "/add-to-index?indexName=x", "/document?indexName=x", "/save-index?indexName=x", "/load-index?indexName=x", "/delete-index?indexName=x", "/compact-index?indexName=x"} {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`)))
 		if rec.Code != http.StatusUnauthorized {

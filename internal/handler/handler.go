@@ -534,6 +534,60 @@ func (ht *HTTP) DeleteIndex(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// CompactIndexResponse is returned after an index was compacted.
+type CompactIndexResponse struct {
+	Status          string `json:"status"`
+	StatusCode      int    `json:"statusCode"`
+	IndexName       string `json:"indexName"`
+	ActiveDocs      int    `json:"activeDocs"`
+	RemovedVersions int    `json:"removedVersions"`
+	Duration        string `json:"duration"`
+	DurationMs      int64  `json:"durationMs"`
+}
+
+// CompactIndex drops deleted and superseded document versions from an index.
+// POST /compact-index?indexName=...
+//
+// Searches keep running during the rebuild; document writes to this index
+// wait until it finishes.
+func (ht *HTTP) CompactIndex(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		errJSON(w, http.StatusMethodNotAllowed, fmt.Errorf("method not allowed"))
+		return
+	}
+
+	indexName := r.URL.Query().Get("indexName")
+	if err := validateIdentifier("indexName", indexName, maxIndexNameLength); err != nil {
+		errJSON(w, http.StatusBadRequest, err)
+		return
+	}
+
+	ht.mu.RLock()
+	sec, ok := ht.engines[indexName]
+	ht.mu.RUnlock()
+	if !ok {
+		errJSON(w, http.StatusNotFound, fmt.Errorf("index %q not found", indexName))
+		return
+	}
+
+	start := time.Now()
+	stats := sec.Compact()
+	elapsed := time.Since(start)
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(CompactIndexResponse{
+		Status:          "success",
+		StatusCode:      http.StatusOK,
+		IndexName:       indexName,
+		ActiveDocs:      stats.ActiveDocuments,
+		RemovedVersions: stats.RemovedVersions,
+		Duration:        elapsed.String(),
+		DurationMs:      elapsed.Milliseconds(),
+	})
+}
+
 // AddToIndex appends the documents from the given JSON file into an existing index.
 func (ht *HTTP) AddToIndex(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {

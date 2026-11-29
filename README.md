@@ -22,15 +22,15 @@ Both take only the dataset path; all other settings are variables at the top of 
 - **Data:** 5 M MusicBrainz docs; fields `song`, `artist`, `album`; filter `year`; result size 100
 - **Env:** Apple M1 Pro, Go 1.27.3, `GOMAXPROCS=10`
 
-100 000 HTTP requests from 16 workers, spread evenly over the four modes: 4 724 RPS. Index time 44.4 s.
+100 000 HTTP requests from 16 workers, spread evenly over the four modes: 4 535 RPS. Index time 44.1 s.
 
 | Mode | avg | p50 | p95 | p99 |
 |---|---:|---:|---:|---:|
-| Overall           | 3.32 ms | 1.18 ms |  8.38 ms |  27.48 ms |
-| Single / NoFilter | 1.80 ms | 0.98 ms |  6.06 ms |  13.29 ms |
-| Single / Filter   | 1.94 ms | 1.03 ms |  6.59 ms |  13.86 ms |
-| Multi / NoFilter  | 7.57 ms | 1.63 ms | 19.60 ms | 111.46 ms |
-| Multi / Filter    | 1.96 ms | 1.17 ms |  5.94 ms |  12.91 ms |
+| Overall           | 3.46 ms | 1.26 ms |  8.76 ms |  28.32 ms |
+| Single / NoFilter | 1.90 ms | 1.04 ms |  6.34 ms |  13.49 ms |
+| Single / Filter   | 2.04 ms | 1.09 ms |  6.79 ms |  14.45 ms |
+| Multi / NoFilter  | 7.86 ms | 1.77 ms | 20.34 ms | 115.15 ms |
+| Multi / Filter    | 2.05 ms | 1.24 ms |  6.14 ms |  13.18 ms |
 
 
 ```bash
@@ -100,7 +100,7 @@ Documents are identified internally by a monotonically increasing `uint32`:
 
 **Update / delete semantics**: updating a document assigns a new internal ID for the new version; deleting removes it outright. In both cases the old internal ID is **eagerly removed** from `Documents`, `ExternalToInternal`, and `InternalToExternal`, and is recorded in `DocDeleted`. The doc-level maps therefore only ever hold live records — `storedDocs` always equals `activeDocs`.
 
-What is *not* cleaned up eagerly are the old version's entries in the inverted index (`DataMap`) and filter bitsets (`FilterBits`); removing a single ID from every posting list is too expensive, so those stale entries linger and are skipped at scan time via the `DocDeleted` tombstone. `len(DocDeleted)` is the count of versions awaiting reclaim and is surfaced as `deletedVersions` in the list-indexes response. Because there is no compaction, stale entries stay until the index is recreated, so memory grows with every update or delete.
+What is *not* cleaned up eagerly are the old version's entries in the inverted index (`DataMap`) and filter bitsets (`FilterBits`); removing a single ID from every posting list is too expensive, so those stale entries linger and are skipped at scan time via the `DocDeleted` tombstone. `len(DocDeleted)` is the count of versions awaiting reclaim and is surfaced as `deletedVersions` in the list-indexes response. They stay until `POST /compact-index` rebuilds the index from live documents, so memory grows with every update or delete until then.
 
 ### 3. Prefix and Fuzzy Matching
 
@@ -109,7 +109,7 @@ At index time, every new term seeds two auxiliary structures:
 - **`Prefix map[string][]string`** — maps every prefix of a term to a list of up to 200 completions (`MaxPrefixTerms`, env `SEARCH52_MAX_PREFIX_TERMS`), filled in term insertion order. Lookup is a single map read — O(1). At query time the bucket is ranked by document frequency (most common first, ties alphabetical): single-term search keeps the top 3 (`SEARCH52_SINGLE_TERM_MAX_PREFIX_TOKENS`), multi-term search keeps the top 50 for the last token (`SEARCH52_MULTI_TERM_MAX_PREFIX_TOKENS`).
 - **`SymSpell`** — a symmetric-delete index (one deletion on each side) used for fuzzy suggestions when the query token has no prefix candidates (i.e. it is not a known prefix of any indexed term). Only terms with length ≥ 4 are added to SymSpell to avoid noise from very short tokens. It catches every edit-distance-1 typo (insert, delete, substitute) plus adjacent transpositions, but it is **not** strictly Levenshtein ≤ 1: two words that share a single-deletion variant also match even when their real distance is 2 (e.g. `bcd` → `abc`, both reduce to `bc`).
 
-Single-term search includes the exact term when it exists, then adds prefix candidates (up to 3). If there are no prefix candidates and no exact term, it falls back to SymSpell suggestions. Fuzzy candidates are ranked at query time by document frequency (most common term first, ties alphabetical) before the per-query cap is applied. Up to 30 candidates are collected per token (`MaxFuzzyTerms`, env `SEARCH52_MAX_FUZZY_TERMS`); single-term search keeps the top 2 (`SEARCH52_SINGLE_TERM_MAX_FUZZY_TOKENS`), multi-term search keeps all of them. Multi-term search applies exact + fuzzy expansion on all-but-last tokens, and exact + adaptive prefix expansion on the last token (the partially-typed word).
+Single-term search includes the exact term when it exists, then adds prefix candidates (up to 3). If there are no prefix candidates and no exact term, it falls back to SymSpell suggestions. Fuzzy candidates are ranked at query time by document frequency (most common term first, ties alphabetical) before the per-query cap is applied. Up to 30 candidates are collected per token (`MaxFuzzyTerms`, env `SEARCH52_MAX_FUZZY_TERMS`); single-term search keeps the top 2 (`SEARCH52_SINGLE_TERM_MAX_FUZZY_TOKENS`), multi-term search keeps all of them. Multi-term search applies exact + fuzzy expansion on all-but-last tokens, and exact + prefix expansion on the last token (the partially-typed word); if the last token is neither a term nor a prefix, it falls back to fuzzy.
 
 ### 4. Bitset Filters
 
@@ -151,6 +151,7 @@ The engine uses a single `sync.RWMutex` plus a lock-free `termSet`:
 
 - All search paths hold **`RLock`** — unlimited concurrent readers, no blocking between searches.
 - Index writes (`Index`, `AddOrUpdateDocument`, `DeleteDocument`) hold **`Lock`** — exclusive, blocks new readers until the write completes.
+- A separate **write mutex** serializes all writes and `Compact`. Searches never take it, so a compaction holds back writes but not searches.
 - **`termSet sync.Map`** — a lock-free set of every indexed term. `SingleTermSearch` and `MultiTermSearch` check exact-term existence here before acquiring `RLock`, avoiding a mutex round-trip for the common case.
 
 `SingleTermSearchLoop` and `MultiTermSearchLoop` acquire `RLock` **once at the top** and hold it across both filter resolution and the posting-map scan:
@@ -199,6 +200,7 @@ Protected endpoints:
 - `POST /save-index`
 - `POST /load-index`
 - `DELETE /delete-index`
+- `POST /compact-index`
 
 Read-only endpoints (`/list-indexes`, `/search`, `/health`) do not require the key.
 
@@ -335,7 +337,15 @@ Only a short read lock is held to copy document references; encoding and disk wr
 
 `DELETE /delete-index?indexName=products` removes the index and all its documents from memory. Only the registry entry is removed under a brief lock: searches, updates and bulk adds already running on that index finish normally (a write that lands after the delete is discarded with the index), and other indexes are not affected. Saved snapshots on disk are not deleted. Returns `404` if the index does not exist.
 
-### 10. Health Check
+### 10. Compact Index
+
+`POST /compact-index?indexName=products` rebuilds the index from its live documents and drops deleted and superseded versions (`deletedVersions` in list-indexes goes to 0). Searches keep running on the old data during the rebuild and only pause for a final pointer swap; document writes to this index wait until compaction finishes, so none are lost. Peak memory is roughly two copies of the index. Returns `404` if the index does not exist.
+
+```json
+{"status":"success","statusCode":200,"indexName":"products","activeDocs":1000000,"removedVersions":100000,"duration":"10.179186917s","durationMs":10179}
+```
+
+### 11. Health Check
 
 ```bash
 curl http://localhost:8080/health

@@ -89,6 +89,11 @@ type SearchEngine struct {
 	termSet atomic.Pointer[sync.Map]
 
 	mu sync.RWMutex
+
+	// writeMu serializes every mutation (upsert, delete, Compact). Searches never
+	// take it, so a long Compact holds back writes but not reads.
+	// Lock order: writeMu before mu.
+	writeMu sync.Mutex
 }
 
 // NewSearchEngine constructs a new engine with per-index-field scoring weights.
@@ -738,6 +743,10 @@ func (se *SearchEngine) MultiTermSearch(
 	se.mu.RLock()
 
 	lastTermGuessArr := se.topByFreqLocked(se.Prefix[rawLastTerm], MultiTermMaxPrefixTokens)
+	if !lastExists && len(lastTermGuessArr) == 0 {
+		// Fallback: a misspelled last word is neither a term nor a prefix.
+		lastTermGuessArr = se.topByFreqLocked(se.Symspell.FuzzySearch(rawLastTerm, MaxFuzzyTerms), MaxFuzzyTerms)
+	}
 
 	for k, firstTerm := range rawFirstTerms {
 		if _, ok := se.termSet.Load().Load(firstTerm); ok {
@@ -817,6 +826,8 @@ func (se *SearchEngine) AddOrUpdateDocument(doc map[string]interface{}) error {
 	localScores := weightedTokenScores(doc, indexFields, fieldWeights)
 
 	// Assign new internal ID, store, and index under a single lock.
+	se.writeMu.Lock()
+	defer se.writeMu.Unlock()
 	se.mu.Lock()
 
 	if oldInternal, exists := se.ExternalToInternal[extID]; exists {
@@ -856,6 +867,8 @@ func (se *SearchEngine) DeleteDocument(externalID string) bool {
 		return false
 	}
 
+	se.writeMu.Lock()
+	defer se.writeMu.Unlock()
 	se.mu.Lock()
 	defer se.mu.Unlock()
 
