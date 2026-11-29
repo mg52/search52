@@ -79,6 +79,7 @@ func newAPIMux(ht *handler.HTTP) *http.ServeMux {
 	mux.HandleFunc("/delete-index", requireAdminKey(ht.DeleteIndex))
 	mux.HandleFunc("/save-index", requireAdminKey(ht.SaveIndex))
 	mux.HandleFunc("/load-index", requireAdminKey(ht.LoadIndex))
+	mux.HandleFunc("/compact-index", requireAdminKey(ht.CompactIndex))
 	return mux
 }
 
@@ -94,6 +95,7 @@ func newAdminMux(ht *handler.HTTP) *http.ServeMux {
 	mux.HandleFunc("/api/delete-index", requireAdminKey(ht.DeleteIndex))
 	mux.HandleFunc("/api/save-index", requireAdminKey(ht.SaveIndex))
 	mux.HandleFunc("/api/load-index", requireAdminKey(ht.LoadIndex))
+	mux.HandleFunc("/api/compact-index", requireAdminKey(ht.CompactIndex))
 	return mux
 }
 
