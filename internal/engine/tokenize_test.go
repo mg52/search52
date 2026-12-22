@@ -427,3 +427,19 @@ func TestAlphaNumericLower_AllRanges(t *testing.T) {
 		}
 	}
 }
+
+func TestTokenize_ListPunctuationSeparates(t *testing.T) {
+	tests := map[string][]string{
+		"rock/pop one,two;three|four:five": {"rock", "pop", "one", "two", "three", "four", "five"},
+		"Omar, Clara / Ann":                {"omar", "clara", "ann"},
+		",/;:|":                            nil,
+		"don't wi-fi R.E.M. R&B":           {"dont", "wifi", "rem", "rb"},
+		"жук/кот,müzik":                    {"жук", "кот", "müzik"},
+		"this/the/that":                    {"this", "that"},
+	}
+	for in, want := range tests {
+		if got := Tokenize(in); !reflect.DeepEqual(got, want) {
+			t.Errorf("Tokenize(%q) = %v, want %v", in, got, want)
+		}
+	}
+}

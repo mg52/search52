@@ -152,7 +152,7 @@ func TestAddOrUpdateDocumentReindexesWeightedScores(t *testing.T) {
 
 	res = mustSingleTermSearchLoop(t, se, "apple", nil)
 	if len(res) != 1 || res[0].ID != "stable-doc" {
-		t.Fatalf("expected old weighted apple posting to be tombstoned, got %+v", res)
+		t.Fatalf("expected old weighted apple posting to be removed, got %+v", res)
 	}
 
 	res = mustSingleTermSearchLoop(t, se, "banana", nil)

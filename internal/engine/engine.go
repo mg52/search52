@@ -6,11 +6,14 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,11 +32,18 @@ type SearchResult struct {
 	Docs []ReturnedDocument `json:"docs"`
 }
 
-// ValueString formats an id or filter value. Floats (what encoding/json yields
-// for every number) are printed without exponent, so 1000000 stays "1000000"
-// instead of "%v"'s "1e+06".
+// ValueString formats an id or filter value. Numbers are printed without exponent,
+// so 1000000 stays "1000000" instead of "%v"'s "1e+06". Integer json.Numbers keep
+// every digit: a float64 would merge ids above 2^53.
 func ValueString(v interface{}) string {
 	switch n := v.(type) {
+	case json.Number:
+		if strings.ContainsAny(n.String(), ".eE") {
+			if f, err := n.Float64(); err == nil {
+				return ValueString(f)
+			}
+		}
+		return n.String()
 	case float64:
 		return strconv.FormatFloat(n, 'f', -1, 64)
 	case float32:
@@ -45,13 +55,13 @@ func ValueString(v interface{}) string {
 var ErrSearchCanceled = errors.New("search canceled")
 
 type IndexStats struct {
-	ActiveDocuments    int
-	StoredDocuments    int
-	TombstonedVersions int // old versions still left in postings/bits
-	IndexFields        []string
-	FieldWeights       map[string]int
-	Filters            map[string]bool
-	ResultSize         int
+	ActiveDocuments int
+	StoredDocuments int
+	RetiredVersions int // versions replaced or deleted since the last Compact
+	IndexFields     []string
+	FieldWeights    map[string]int
+	Filters         map[string]bool
+	ResultSize      int
 }
 
 type termCandidate struct {
@@ -67,8 +77,7 @@ type postingCandidate struct {
 // SearchEngine maintains an inverted index plus auxiliary structures for
 // prefix and fuzzy lookup. It is safe for concurrent use.
 type SearchEngine struct {
-	DataMap    map[string]map[uint32]int // term -> internalDocID -> postings
-	DocDeleted map[uint32]bool           // internalDocID -> deleted?
+	DataMap map[string]map[uint32]int // term -> internalDocID -> postings
 
 	// ID mapping: updates create a NEW internalDocID and delete the previous one
 	ExternalToInternal map[string]uint32 // externalDocID -> current internalDocID
@@ -102,7 +111,6 @@ type SearchEngine struct {
 func NewSearchEngine(indexFields []string, fieldWeights map[string]int, filters map[string]bool, resultSize int) *SearchEngine {
 	se := &SearchEngine{
 		DataMap:            make(map[string]map[uint32]int),
-		DocDeleted:         make(map[uint32]bool),
 		ExternalToInternal: make(map[string]uint32),
 		InternalToExternal: make(map[uint32]string),
 		nextInternalID:     1,
@@ -124,14 +132,20 @@ func (se *SearchEngine) Stats() IndexStats {
 	defer se.mu.RUnlock()
 
 	return IndexStats{
-		ActiveDocuments:    len(se.ExternalToInternal),
-		StoredDocuments:    len(se.Documents),
-		TombstonedVersions: len(se.DocDeleted),
-		IndexFields:        append([]string(nil), se.IndexFields...),
-		FieldWeights:       copyIntMap(se.FieldWeights),
-		Filters:            copyBoolMap(se.Filters),
-		ResultSize:         se.ResultSize,
+		ActiveDocuments: len(se.ExternalToInternal),
+		StoredDocuments: len(se.Documents),
+		RetiredVersions: se.retiredIDsLocked(),
+		IndexFields:     append([]string(nil), se.IndexFields...),
+		FieldWeights:    copyIntMap(se.FieldWeights),
+		Filters:         copyBoolMap(se.Filters),
+		ResultSize:      se.ResultSize,
 	}
+}
+
+// retiredIDsLocked counts internal IDs that no longer belong to a document.
+// Caller must hold se.mu.RLock or se.writeMu.
+func (se *SearchEngine) retiredIDsLocked() int {
+	return int(se.nextInternalID) - 1 - len(se.Documents)
 }
 
 func (se *SearchEngine) FilterFields() map[string]bool {
@@ -234,6 +248,61 @@ func (se *SearchEngine) indexTokenLocked(term string, id uint32, score int) {
 	docMap[id] += score
 }
 
+// oldVersion returns the stored version of extID and its terms, so the caller can
+// tokenize before taking se.mu. Caller must hold se.writeMu.
+func (se *SearchEngine) oldVersion(extID string) (id uint32, terms map[string]int, ok bool) {
+	id, ok = se.ExternalToInternal[extID]
+	if ok {
+		terms = weightedTokenScores(se.Documents[id], se.IndexFields, se.FieldWeights)
+	}
+	return id, terms, ok
+}
+
+// removeVersionLocked erases a document version from every index structure.
+// terms must be the version's own terms. Caller must hold se.mu.Lock().
+func (se *SearchEngine) removeVersionLocked(id uint32, terms map[string]int) {
+	for term := range terms {
+		docMap := se.DataMap[term]
+		delete(docMap, id)
+		if len(docMap) == 0 {
+			se.removeTermLocked(term)
+		}
+	}
+	for field := range se.Filters {
+		for _, key := range filterKeys(field, se.Documents[id][field]) {
+			filterBitClear(se.FilterBits[key], id)
+		}
+	}
+	delete(se.Documents, id)
+	delete(se.InternalToExternal, id)
+}
+
+// removeTermLocked drops a term no document uses any more; it undoes the new-term
+// branch of indexTokenLocked. Caller must hold se.mu.Lock().
+func (se *SearchEngine) removeTermLocked(term string) {
+	delete(se.DataMap, term)
+	se.termSet.Load().Delete(term)
+	if utf8.RuneCountInString(term) >= 4 {
+		se.Symspell.DeleteWord(term)
+	}
+	for i := range term {
+		if i == 0 {
+			continue
+		}
+		pfx := term[:i]
+		words := se.Prefix[pfx]
+		at := slices.Index(words, term)
+		if at < 0 {
+			continue // the bucket was full when the term was added
+		}
+		if len(words) == 1 {
+			delete(se.Prefix, pfx)
+		} else {
+			se.Prefix[pfx] = slices.Delete(words, at, at+1)
+		}
+	}
+}
+
 func (se *SearchEngine) setFilterBitsLocked(doc map[string]interface{}, internalID uint32, filters map[string]bool) {
 	for field := range filters {
 		value, exists := doc[field]
@@ -248,7 +317,7 @@ func (se *SearchEngine) setFilterBitsLocked(doc map[string]interface{}, internal
 
 func filterKeys(field string, value interface{}) []string {
 	switch v := value.(type) {
-	case int, int8, int16, int32, int64, float32, float64, bool:
+	case int, int8, int16, int32, int64, float32, float64, bool, json.Number:
 		return []string{field + ":" + ValueString(v)}
 	case string:
 		if v == "" {
@@ -328,7 +397,6 @@ func (se *SearchEngine) SingleTermSearchLoop(
 		return nil, nil
 	}
 
-	deleted := se.DocDeleted
 	h := make([]internalHit, 0, k)
 
 	var visited *visitedBits
@@ -351,10 +419,6 @@ func (se *SearchEngine) SingleTermSearchLoop(
 			}
 
 			if visited != nil && visited.markSeen(id) {
-				continue
-			}
-
-			if deleted[id] {
 				continue
 			}
 
@@ -490,7 +554,6 @@ func (se *SearchEngine) MultiTermSearchLoop(
 		defer putVisited(visited)
 	}
 
-	deleted := se.DocDeleted
 	h := make([]internalHit, 0, k)
 
 	extMap := se.InternalToExternal
@@ -507,10 +570,6 @@ func (se *SearchEngine) MultiTermSearchLoop(
 			}
 
 			if visited != nil && visited.markSeen(internalID) {
-				continue
-			}
-
-			if deleted[internalID] {
 				continue
 			}
 
@@ -720,6 +779,25 @@ func (se *SearchEngine) SingleTermSearch(
 		return nil, err
 	}
 
+	// The top completions are picked before filtering, so a filter can empty them:
+	// retry with the whole prefix bucket when the page is not full.
+	if len(filters) > 0 && len(docs) < se.ResultSize && len(prefixTokens) == maxPrefixTokens {
+		se.mu.RLock()
+		all := se.topByFreqLocked(se.Prefix[query], MaxPrefixTerms)
+		se.mu.RUnlock()
+
+		for _, term := range all {
+			if _, ok := seen[term]; !ok {
+				candidates = append(candidates, termCandidate{term: term, boost: 1})
+			}
+		}
+
+		docs, err = se.SingleTermSearchLoop(ctx, candidates, filters)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	return &SearchResult{Docs: docs}, nil
 }
 
@@ -742,7 +820,9 @@ func (se *SearchEngine) MultiTermSearch(
 
 	se.mu.RLock()
 
-	lastTermGuessArr := se.topByFreqLocked(se.Prefix[rawLastTerm], MultiTermMaxPrefixTokens)
+	lastTermGuessArr := se.topByFreqLocked(se.Prefix[rawLastTerm], MaxPrefixTerms)
+	topN := min(len(lastTermGuessArr), MultiTermMaxPrefixTokens)
+	lastTermGuessArr, restGuesses := lastTermGuessArr[:topN], lastTermGuessArr[topN:]
 	if !lastExists && len(lastTermGuessArr) == 0 {
 		// Fallback: a misspelled last word is neither a term nor a prefix.
 		lastTermGuessArr = se.topByFreqLocked(se.Symspell.FuzzySearch(rawLastTerm, MaxFuzzyTerms), MaxFuzzyTerms)
@@ -794,13 +874,27 @@ func (se *SearchEngine) MultiTermSearch(
 		return nil, err
 	}
 
+	// The top completions are picked without looking at the other terms or filters,
+	// so they may miss: retry with the whole prefix bucket when the page is not full.
+	if len(restGuesses) > 0 && len(docs) < se.ResultSize {
+		for _, guess := range restGuesses {
+			termArrList[lastQueryIndex] = append(termArrList[lastQueryIndex], termCandidate{term: guess, boost: 1})
+		}
+
+		docs, err = se.MultiTermSearchLoop(ctx, termArrList, filters)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	return &SearchResult{Docs: docs}, nil
 }
 
 // AddOrUpdateDocument inserts or updates a single document.
 // Semantics:
-// - If extID is new: assign a new internal ID and index it.
-// - If extID exists: mark old internal ID deleted, assign a new one, store+index new version.
+//   - If extID is new: assign a new internal ID and index it.
+//   - If extID exists: index the new version under a new internal ID and erase the old one,
+//     under one lock, so a search sees exactly one of the two.
 func (se *SearchEngine) AddOrUpdateDocument(doc map[string]interface{}) error {
 	if doc == nil {
 		return fmt.Errorf("doc is nil")
@@ -828,13 +922,8 @@ func (se *SearchEngine) AddOrUpdateDocument(doc map[string]interface{}) error {
 	// Assign new internal ID, store, and index under a single lock.
 	se.writeMu.Lock()
 	defer se.writeMu.Unlock()
+	oldInternal, oldTerms, exists := se.oldVersion(extID)
 	se.mu.Lock()
-
-	if oldInternal, exists := se.ExternalToInternal[extID]; exists {
-		se.DocDeleted[oldInternal] = true
-		delete(se.Documents, oldInternal)
-		delete(se.InternalToExternal, oldInternal)
-	}
 
 	internal := se.nextInternalID
 	se.nextInternalID++
@@ -853,15 +942,18 @@ func (se *SearchEngine) AddOrUpdateDocument(doc map[string]interface{}) error {
 
 	se.setFilterBitsLocked(doc, internal, filters)
 
+	// After the insert, so terms shared by both versions are not dropped and re-added.
+	if exists {
+		se.removeVersionLocked(oldInternal, oldTerms)
+	}
+
 	se.mu.Unlock()
 
 	return nil
 }
 
-// DeleteDocument removes the given external doc ID from the engine immediately:
-// Documents, ExternalToInternal, and InternalToExternal are cleaned up now. DocDeleted is set so that stale postings in DataMap and
-// FilterBits (which are too expensive to remove individually) are excluded from
-// search results.
+// DeleteDocument removes the document with the given external ID and all its
+// index entries. It reports whether the document existed.
 func (se *SearchEngine) DeleteDocument(externalID string) bool {
 	if externalID == "" || externalID == "<nil>" {
 		return false
@@ -869,18 +961,17 @@ func (se *SearchEngine) DeleteDocument(externalID string) bool {
 
 	se.writeMu.Lock()
 	defer se.writeMu.Unlock()
-	se.mu.Lock()
-	defer se.mu.Unlock()
 
-	internal, ok := se.ExternalToInternal[externalID]
+	internal, terms, ok := se.oldVersion(externalID)
 	if !ok {
 		return false
 	}
 
-	se.DocDeleted[internal] = true
-	delete(se.Documents, internal)
+	se.mu.Lock()
+	defer se.mu.Unlock()
+
+	se.removeVersionLocked(internal, terms)
 	delete(se.ExternalToInternal, externalID)
-	delete(se.InternalToExternal, internal)
 
 	return true
 }

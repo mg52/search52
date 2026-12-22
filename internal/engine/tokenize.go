@@ -18,10 +18,10 @@ func Tokenize(content string) []string {
 	var tokens []string
 	i := 0
 	for i < len(content) {
-		// Skip whitespace.
+		// Skip separators.
 		for i < len(content) {
 			if c := content[i]; c < utf8.RuneSelf {
-				if asciiSpace[c] {
+				if asciiSeparator[c] {
 					i++
 					continue
 				}
@@ -38,7 +38,7 @@ func Tokenize(content string) []string {
 		start := i
 		for i < len(content) {
 			if c := content[i]; c < utf8.RuneSelf {
-				if asciiSpace[c] {
+				if asciiSeparator[c] {
 					break
 				}
 				i++
@@ -58,8 +58,12 @@ func Tokenize(content string) []string {
 	return tokens
 }
 
-// asciiSpace mirrors the whitespace set used by strings.Fields for ASCII bytes.
-var asciiSpace = [utf8.RuneSelf]bool{'\t': true, '\n': true, '\v': true, '\f': true, '\r': true, ' ': true}
+// asciiSeparator holds the ASCII bytes that end a word: whitespace plus list
+// punctuation. Other punctuation is stripped inside a word (don't -> dont).
+var asciiSeparator = [utf8.RuneSelf]bool{
+	'\t': true, '\n': true, '\v': true, '\f': true, '\r': true, ' ': true,
+	'/': true, ',': true, ';': true, ':': true, '|': true,
+}
 
 // alphaNumericLower lowercases ASCII letters, passes through Unicode letters and
 // digits, and strips everything else. For strings that are already clean lowercase

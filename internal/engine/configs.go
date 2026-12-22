@@ -8,8 +8,9 @@ import (
 var (
 	// MaxPrefixTerms caps how many terms are stored per prefix key (first seen
 	// wins). At query time the whole bucket is ranked by document frequency;
-	// single-term search keeps the top SingleTermMaxPrefixTokens, multi-term
-	// search the top MultiTermMaxPrefixTokens for the last token.
+	// single-term search keeps the top SingleTermMaxPrefixTokens (all of them if
+	// a filter leaves the page short), multi-term search the top
+	// MultiTermMaxPrefixTokens for the last token (all of them if the page is short).
 	MaxPrefixTerms = 200
 	// MaxFuzzyTerms caps how many SymSpell candidates are collected per query
 	// token before they are ranked by document frequency; single-term search
@@ -19,7 +20,8 @@ var (
 	SingleTermMaxPrefixTokens = 3
 	SingleTermMaxFuzzyTokens  = 2
 	// MultiTermMaxPrefixTokens caps the ranked completions used for the last
-	// token of a multi-term query; each one is probed per scanned document.
+	// token of a multi-term query; each one is probed per scanned document. The
+	// rest of the bucket is used only when these leave the page short.
 	MultiTermMaxPrefixTokens = 50
 	SingleTermSkipWholeScan  = false
 	MultiTermSkipWholeScan   = false

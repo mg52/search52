@@ -1,9 +1,11 @@
 package handler
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -309,7 +311,7 @@ func TestSaveLoadPreservesDocumentContent(t *testing.T) {
 	h.DataDir = t.TempDir()
 	se := engine.NewSearchEngine([]string{"name"}, nil, map[string]bool{"tags": true}, 10)
 	want := map[string]interface{}{
-		"id": "7", "name": "Çiğ köfte \"quoted\"", "year": float64(2026), "big": float64(1500000),
+		"id": "7", "name": "Çiğ köfte \"quoted\"", "year": json.Number("2026"), "big": json.Number("9007199254740993"),
 		"tags": []interface{}{"a", "b"}, "nested": map[string]interface{}{"k": "v"}, "flag": true, "nothing": nil,
 	}
 	if err := se.AddOrUpdateDocument(want); err != nil {
@@ -550,4 +552,61 @@ func TestDeleteThenRecreateOrReload(t *testing.T) {
 	if h.engines["products"].StoredDocumentCount() != 2 {
 		t.Fatal("reloaded index lost documents")
 	}
+}
+
+// Integer ids above 2^53 must stay distinct through every way a document enters.
+func TestLargeNumericIDsStayDistinct(t *testing.T) {
+	const a, b = "9007199254740992", "9007199254740993" // equal as float64
+	check := func(t *testing.T, se *engine.SearchEngine) {
+		t.Helper()
+		assertEngineSearchIDs(t, mustEngineSearch(t, se, "first", nil), a)
+		assertEngineSearchIDs(t, mustEngineSearch(t, se, "second", map[string][]interface{}{"ref": {b}}), b)
+	}
+	newHTTP := func() *HTTP {
+		h := NewHTTP()
+		h.DataDir = t.TempDir()
+		h.engines["x"] = engine.NewSearchEngine([]string{"name"}, nil, map[string]bool{"ref": true}, 10)
+		return h
+	}
+	docA := `{"id":` + a + `,"name":"first","ref":` + a + `}`
+	docB := `{"id":` + b + `,"name":"second","ref":` + b + `}`
+
+	single := newHTTP()
+	for _, doc := range []string{docA, docB} {
+		rr := httptest.NewRecorder()
+		single.AddOrUpdateDocument(rr, httptest.NewRequest(http.MethodPost, "/document?indexName=x", strings.NewReader(`{"document":`+doc+`}`)))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("upsert: %d %s", rr.Code, rr.Body.String())
+		}
+	}
+	check(t, single.engines["x"])
+
+	upload := func(h *HTTP, content string) int {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		part, _ := mw.CreateFormFile("file", "docs.json")
+		_, _ = part.Write([]byte(content))
+		_ = mw.Close()
+		req := httptest.NewRequest(http.MethodPost, "/add-to-index?indexName=x", &buf)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		rr := httptest.NewRecorder()
+		h.AddToIndex(rr, req)
+		return rr.Code
+	}
+	bulk := newHTTP()
+	if code := upload(bulk, "["+docA+","+docB+"]\n"); code != http.StatusOK {
+		t.Fatalf("bulk upload: %d", code)
+	}
+	check(t, bulk.engines["x"])
+	if code := upload(bulk, "["+docA+"] trailing"); code != http.StatusBadRequest {
+		t.Fatalf("trailing data after the array: %d, want 400", code)
+	}
+
+	post(bulk.SaveIndex, "/save-index?indexName=x")
+	loaded := NewHTTP()
+	loaded.DataDir = bulk.DataDir
+	if rr := post(loaded.LoadIndex, "/load-index?indexName=x"); rr.Code != http.StatusOK {
+		t.Fatalf("load: %d %s", rr.Code, rr.Body.String())
+	}
+	check(t, loaded.engines["x"])
 }
