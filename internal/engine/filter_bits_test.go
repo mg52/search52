@@ -10,7 +10,6 @@ func newTestEngineWithData(data map[string][]uint64) *SearchEngine {
 	return &SearchEngine{
 		mu:         sync.RWMutex{},
 		FilterBits: data,
-		DocDeleted: make(map[uint32]bool),
 		ResultSize: 100,
 	}
 }

@@ -85,9 +85,9 @@ DataMap map[string]map[uint32]int
 // term → internalDocID → score
 ```
 
-Every document is tokenized from the configured `IndexFields`. Tokenization lowercases the text, strips every non-ASCII-alphanumeric character, and drops a fixed stop-word list (`a`, `the`, `and`). Index fields can optionally define `fieldWeights`; missing weights default to `1`, while the HTTP API rejects non-positive weights. Each token receives a normalized score based on its field weight, so a token from a field with weight `3` is worth three times a token from a field with weight `1` while keeping the document's total score budget roughly stable. If the same token appears multiple times its scores are summed, so denser matches rank higher. `DataMap` is the primary posting-list and ranking structure used by the search hot path.
+Every document is tokenized from the configured `IndexFields`. Tokenization lowercases the text, splits it on whitespace and on `/`, `,`, `;`, `:`, `|`, strips all other punctuation inside a word (`don't` → `dont`, `wi-fi` → `wifi`), keeps letters and digits of every script, and drops a fixed stop-word list (`a`, `the`, `and`). Index fields can optionally define `fieldWeights`; missing weights default to `1`, while the HTTP API rejects non-positive weights. Each token receives a normalized score based on its field weight, so a token from a field with weight `3` is worth three times a token from a field with weight `1` while keeping the document's total score budget roughly stable. If the same token appears multiple times its scores are summed, so denser matches rank higher. `DataMap` is the primary posting-list and ranking structure used by the search hot path.
 
-### 2. Internal IDs and Tombstones
+### 2. Internal IDs, Updates and Deletes
 
 Documents are identified internally by a monotonically increasing `uint32`:
 
@@ -96,11 +96,10 @@ Documents are identified internally by a monotonically increasing `uint32`:
 | `ExternalToInternal` | caller's string ID → current internal ID (active docs only) |
 | `InternalToExternal` | internal ID → caller's string ID (active docs only) |
 | `Documents` | internal ID → raw field map (active docs only) |
-| `DocDeleted` | tombstoned internal ID → true |
 
-**Update / delete semantics**: updating a document assigns a new internal ID for the new version; deleting removes it outright. In both cases the old internal ID is **eagerly removed** from `Documents`, `ExternalToInternal`, and `InternalToExternal`, and is recorded in `DocDeleted`. The doc-level maps therefore only ever hold live records — `storedDocs` always equals `activeDocs`.
+**Update / delete semantics**: a write removes the old version completely. The stored document is tokenized again to find its terms (before the lock is taken), then its internal ID is erased from those posting lists, the filter bitsets and the ID maps. A term no document uses any more also leaves `termSet`, `Prefix` and SymSpell. An update indexes the new version under a new internal ID and erases the old one under the same lock, so a search always sees exactly one of them.
 
-What is *not* cleaned up eagerly are the old version's entries in the inverted index (`DataMap`) and filter bitsets (`FilterBits`); removing a single ID from every posting list is too expensive, so those stale entries linger and are skipped at scan time via the `DocDeleted` tombstone. `len(DocDeleted)` is the count of versions awaiting reclaim and is surfaced as `deletedVersions` in the list-indexes response. They stay until `POST /compact-index` rebuilds the index from live documents, so memory grows with every update or delete until then.
+Internal IDs are not reused, Go maps keep their memory after deletes, and a term that did not fit in a full `Prefix` bucket is not added when a slot frees up. `POST /compact-index` rebuilds the index to reclaim all three. The number of IDs retired since the last compaction is surfaced as `deletedVersions` in the list-indexes response.
 
 ### 3. Prefix and Fuzzy Matching
 
@@ -109,7 +108,7 @@ At index time, every new term seeds two auxiliary structures:
 - **`Prefix map[string][]string`** — maps every prefix of a term to a list of up to 200 completions (`MaxPrefixTerms`, env `SEARCH52_MAX_PREFIX_TERMS`), filled in term insertion order. Lookup is a single map read — O(1). At query time the bucket is ranked by document frequency (most common first, ties alphabetical): single-term search keeps the top 3 (`SEARCH52_SINGLE_TERM_MAX_PREFIX_TOKENS`), multi-term search keeps the top 50 for the last token (`SEARCH52_MULTI_TERM_MAX_PREFIX_TOKENS`).
 - **`SymSpell`** — a symmetric-delete index (one deletion on each side) used for fuzzy suggestions when the query token has no prefix candidates (i.e. it is not a known prefix of any indexed term). Only terms with length ≥ 4 are added to SymSpell to avoid noise from very short tokens. It catches every edit-distance-1 typo (insert, delete, substitute) plus adjacent transpositions, but it is **not** strictly Levenshtein ≤ 1: two words that share a single-deletion variant also match even when their real distance is 2 (e.g. `bcd` → `abc`, both reduce to `bc`).
 
-Single-term search includes the exact term when it exists, then adds prefix candidates (up to 3). If there are no prefix candidates and no exact term, it falls back to SymSpell suggestions. Fuzzy candidates are ranked at query time by document frequency (most common term first, ties alphabetical) before the per-query cap is applied. Up to 30 candidates are collected per token (`MaxFuzzyTerms`, env `SEARCH52_MAX_FUZZY_TERMS`); single-term search keeps the top 2 (`SEARCH52_SINGLE_TERM_MAX_FUZZY_TOKENS`), multi-term search keeps all of them. Multi-term search applies exact + fuzzy expansion on all-but-last tokens, and exact + prefix expansion on the last token (the partially-typed word); if the last token is neither a term nor a prefix, it falls back to fuzzy.
+Single-term search includes the exact term when it exists, then adds prefix candidates (up to 3). If filters are set and those candidates do not fill the result page, the search is repeated with every stored completion of the prefix. If there are no prefix candidates and no exact term, it falls back to SymSpell suggestions. Fuzzy candidates are ranked at query time by document frequency (most common term first, ties alphabetical) before the per-query cap is applied. Up to 30 candidates are collected per token (`MaxFuzzyTerms`, env `SEARCH52_MAX_FUZZY_TERMS`); single-term search keeps the top 2 (`SEARCH52_SINGLE_TERM_MAX_FUZZY_TOKENS`), multi-term search keeps all of them. Multi-term search applies exact + fuzzy expansion on all-but-last tokens, and exact + prefix expansion on the last token (the partially-typed word); if the last token is neither a term nor a prefix, it falls back to fuzzy. If the top 50 completions do not fill the result page, the search is repeated with every stored completion of the last token.
 
 ### 4. Bitset Filters
 
@@ -227,7 +226,7 @@ curl -X POST http://localhost:8080/create-index \
 curl http://localhost:8080/list-indexes
 ```
 
-The response includes every in-memory index and its document counts. `activeDocs` is the current live record count; `storedDocs` is the number of documents materialised in memory (always equal to `activeDocs`, since tombstoned versions are removed eagerly); `deletedVersions` is the number of stale posting/bitset versions left behind by updates and deletes (`len(DocDeleted)`).
+The response includes every in-memory index and its document counts. `activeDocs` is the current live record count; `storedDocs` is the number of documents materialised in memory (always equal to `activeDocs`, since old versions are removed immediately); `deletedVersions` is the number of versions replaced or deleted since the last compaction.
 
 ```json
 {
@@ -339,7 +338,7 @@ Only a short read lock is held to copy document references; encoding and disk wr
 
 ### 10. Compact Index
 
-`POST /compact-index?indexName=products` rebuilds the index from its live documents and drops deleted and superseded versions (`deletedVersions` in list-indexes goes to 0). Searches keep running on the old data during the rebuild and only pause for a final pointer swap; document writes to this index wait until compaction finishes, so none are lost. Peak memory is roughly two copies of the index. Returns `404` if the index does not exist.
+`POST /compact-index?indexName=products` rebuilds the index from its live documents to reclaim the memory left by updates and deletes (`deletedVersions` in list-indexes goes to 0). Search results do not depend on it, except for terms that did not fit in a full prefix bucket. Searches keep running on the old data during the rebuild and only pause for a final pointer swap; document writes to this index wait until compaction finishes, so none are lost. Peak memory is roughly two copies of the index. Returns `404` if the index does not exist.
 
 ```json
 {"status":"success","statusCode":200,"indexName":"products","activeDocs":1000000,"removedVersions":100000,"duration":"10.179186917s","durationMs":10179}
@@ -372,6 +371,8 @@ The admin UI runs on a separate port and shares the same in-memory engine instan
 - add or update a single JSON document
 - delete a single document by ID
 - run search queries with optional filters
+- save an index to disk and load it back
+- delete an index
 
 The UI port can be changed with `SEARCH52_ADMIN_ADDR`; the API port can be changed with `SEARCH52_API_ADDR`.
 

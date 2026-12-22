@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -15,7 +16,6 @@ func newTestEngine() *SearchEngine {
 			"apple": {
 				1: 10,
 				2: 20,
-				3: 5,
 			},
 			"iphone": {
 				1: 30,
@@ -23,21 +23,15 @@ func newTestEngine() *SearchEngine {
 			},
 			"phone": {
 				2: 25,
-				3: 40,
 			},
-		},
-		DocDeleted: map[uint32]bool{
-			3: true,
 		},
 		Documents: map[uint32]map[string]interface{}{
 			1: {"id": "doc1"},
 			2: {"id": "doc2"},
-			3: {"id": "doc3"},
 		},
 		InternalToExternal: map[uint32]string{
 			1: "doc1",
 			2: "doc2",
-			3: "doc3",
 		},
 		nextInternalID: 4,
 		ResultSize:     100,
@@ -51,7 +45,6 @@ func newTestEngineForMultiTerm() *SearchEngine {
 			"apple": {
 				1: 10,
 				2: 20,
-				3: 5,
 			},
 			"mapple": {
 				4: 7,
@@ -70,13 +63,9 @@ func newTestEngineForMultiTerm() *SearchEngine {
 				70: 25,
 			},
 		},
-		DocDeleted: map[uint32]bool{
-			3: true,
-		},
 		Documents: map[uint32]map[string]interface{}{
 			1:  {"id": "doc1"},
 			2:  {"id": "doc2"},
-			3:  {"id": "doc3"},
 			4:  {"id": "doc4"},
 			7:  {"id": "doc7"},
 			10: {"id": "doc10"},
@@ -86,7 +75,6 @@ func newTestEngineForMultiTerm() *SearchEngine {
 		InternalToExternal: map[uint32]string{
 			1:  "doc1",
 			2:  "doc2",
-			3:  "doc3",
 			4:  "doc4",
 			7:  "doc7",
 			10: "doc10",
@@ -390,7 +378,7 @@ func TestAddOrUpdateAndDelete_E2E(t *testing.T) {
 	assertIDs(t, mustSingleTermSearchLoop(t, se, "cloudy", nil), "3")
 
 	// 3) Update doc2: remove "rio", add "sunny"
-	// Old internal version should become tombstoned, new version indexed.
+	// Old internal version should be erased, new version indexed.
 	err = se.AddOrUpdateDocument(map[string]interface{}{
 		"id":    "2",
 		"title": "Sunny Days",
@@ -1376,9 +1364,9 @@ func TestTermSet_MultipleDocsSameTermBothPresent(t *testing.T) {
 	}
 }
 
-// TestTermSet_DeletedDocTermsRemain verifies that deleting a doc
-// does NOT remove its terms from the termSet — they persist.
-func TestTermSet_DeletedDocTermsRemain(t *testing.T) {
+// TestTermSet_DeleteDropsUnusedTerms verifies that deleting a doc removes the
+// terms only it used, and keeps terms another doc still uses.
+func TestTermSet_DeleteDropsUnusedTerms(t *testing.T) {
 	se := newTermSetEngine()
 	if err := se.AddOrUpdateDocument(map[string]interface{}{
 		"id":    "1",
@@ -1387,17 +1375,26 @@ func TestTermSet_DeletedDocTermsRemain(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := se.AddOrUpdateDocument(map[string]interface{}{
+		"id":    "2",
+		"title": "Signal",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	se.DeleteDocument("1")
 
-	// Terms must still be in termSet (DataMap still has them).
-	if !inTermSet(se, "phantom") || !inTermSet(se, "signal") {
-		t.Error("terms of a deleted doc must remain in termSet")
+	if inTermSet(se, "phantom") {
+		t.Error("term used only by the deleted doc must leave termSet")
+	}
+	if !inTermSet(se, "signal") {
+		t.Error("term still used by another doc must stay in termSet")
 	}
 }
 
-// TestTermSet_UpdateAddsNewTerms verifies that updating a doc with new content
-// adds the new terms to termSet while old terms also remain.
-func TestTermSet_UpdateAddsNewTerms(t *testing.T) {
+// TestTermSet_UpdateReplacesTerms verifies that updating a doc with new content
+// adds the new terms to termSet and drops the old ones.
+func TestTermSet_UpdateReplacesTerms(t *testing.T) {
 	se := newTermSetEngine()
 	if err := se.AddOrUpdateDocument(map[string]interface{}{
 		"id":    "1",
@@ -1417,9 +1414,8 @@ func TestTermSet_UpdateAddsNewTerms(t *testing.T) {
 	if !inTermSet(se, "golden") || !inTermSet(se, "storm") {
 		t.Error("new terms from update must be in termSet")
 	}
-	// Old terms also remain (DataMap still holds them)
-	if !inTermSet(se, "crimson") || !inTermSet(se, "wave") {
-		t.Error("old terms must remain in termSet")
+	if inTermSet(se, "crimson") || inTermSet(se, "wave") {
+		t.Error("old terms must leave termSet")
 	}
 }
 
@@ -1547,9 +1543,6 @@ func assertEnginesEquivalent(t *testing.T, want, got *SearchEngine) {
 	if !reflect.DeepEqual(want.Documents, got.Documents) {
 		t.Fatalf("Documents mismatch")
 	}
-	if !reflect.DeepEqual(want.DocDeleted, got.DocDeleted) {
-		t.Fatalf("DocDeleted mismatch")
-	}
 	if !reflect.DeepEqual(want.ExternalToInternal, got.ExternalToInternal) {
 		t.Fatalf("ExternalToInternal mismatch")
 	}
@@ -1572,7 +1565,7 @@ func TestStatsAndStoredDocumentCount_AfterUpdateAndDelete(t *testing.T) {
 
 	add("a", "apple")
 	add("b", "banana")
-	add("a", "apricot") // update: old version of "a" becomes a tombstone
+	add("a", "apricot") // update: retires the old version of "a"
 	if !se.DeleteDocument("b") {
 		t.Fatal("DeleteDocument(b) = false")
 	}
@@ -1581,7 +1574,7 @@ func TestStatsAndStoredDocumentCount_AfterUpdateAndDelete(t *testing.T) {
 	}
 
 	st := se.Stats()
-	if st.ActiveDocuments != 1 || st.StoredDocuments != 1 || st.TombstonedVersions != 2 {
+	if st.ActiveDocuments != 1 || st.StoredDocuments != 1 || st.RetiredVersions != 2 {
 		t.Fatalf("unexpected stats: %+v", st)
 	}
 	if !reflect.DeepEqual(st.IndexFields, []string{"title"}) || !st.Filters["year"] || st.ResultSize != 10 {
@@ -1674,6 +1667,8 @@ func TestFilterKeys(t *testing.T) {
 		{"interface slice", []interface{}{"a", float64(2), nil, true}, []string{"year:a", "year:2", "year:true"}},
 		{"bool", true, []string{"year:true"}},
 		{"large float no exponent", float64(1000000), []string{"year:1000000"}},
+		{"json integer", json.Number("9007199254740993"), []string{"year:9007199254740993"}},
+		{"json number forms", []interface{}{json.Number("1e6"), json.Number("2.0"), json.Number("2.5")}, []string{"year:1000000", "year:2", "year:2.5"}},
 		{"unsupported type", map[string]int{}, nil},
 		{"nil", nil, nil},
 	}
@@ -1746,30 +1741,44 @@ func TestPrefixRankedByFrequency(t *testing.T) {
 	}
 }
 
-// Multi-term search uses only the top MultiTermMaxPrefixTokens completions of
-// the last token, ranked by frequency.
-func TestMultiTermLastTokenUsesTopNPrefix(t *testing.T) {
+// Multi-term search tries the top MultiTermMaxPrefixTokens completions of the
+// last token first and widens to the whole bucket only when the page is short.
+func TestMultiTermLastTokenWidensPrefix(t *testing.T) {
 	old := MultiTermMaxPrefixTokens
 	MultiTermMaxPrefixTokens = 1
 	t.Cleanup(func() { MultiTermMaxPrefixTokens = old })
 
-	se := NewSearchEngine([]string{"title"}, nil, nil, 10)
-	se.Index([]map[string]interface{}{
-		{"id": "1", "title": "red apricot"}, // inserted first, rarer
-		{"id": "2", "title": "red apple"},
-		{"id": "3", "title": "red apple"},
-	})
-	res, err := se.Search(context.Background(), "red ap", nil)
-	if err != nil {
-		t.Fatal(err)
+	docs := []map[string]interface{}{
+		{"id": "1", "title": "red apricot", "cat": "x"},
+		{"id": "2", "title": "red apple", "cat": "y"},
+		{"id": "3", "title": "red apple", "cat": "y"},
+		{"id": "4", "title": "blue apex", "cat": "y"},
+		{"id": "5", "title": "red ap", "cat": "z"},
 	}
-	ids := []string{}
-	for _, d := range res.Docs {
-		ids = append(ids, d.ID)
+	cat := func(c string) map[string][]interface{} { return map[string][]interface{}{"cat": {c}} }
+	tests := []struct {
+		name       string
+		resultSize int
+		query      string
+		filters    map[string][]interface{}
+		want       []string
+	}{
+		{"full page is not widened", 3, "red ap", nil, []string{"2", "3", "5"}},
+		{"short page is widened", 10, "red ap", nil, []string{"1", "2", "3", "5"}},
+		{"top completion misses the other term", 10, "blue ap", nil, []string{"4"}},
+		{"top completion misses the filter", 10, "red ap", cat("x"), []string{"1"}},
+		{"nothing matches", 10, "blue ap", cat("x"), nil},
 	}
-	sort.Strings(ids)
-	if !reflect.DeepEqual(ids, []string{"2", "3"}) {
-		t.Fatalf("ids = %v, want [2 3] (only top completion apple)", ids)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			se := NewSearchEngine([]string{"title"}, nil, map[string]bool{"cat": true}, tt.resultSize)
+			se.Index(docs)
+			res, err := se.Search(context.Background(), tt.query, tt.filters)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertIDs(t, res.Docs, tt.want...)
+		})
 	}
 }
 
@@ -1800,5 +1809,54 @@ func TestMultiTermLastTokenFuzzyFallback(t *testing.T) {
 	// "pha" is a prefix of "phase": prefix path only, so phone/plane stay out.
 	if got := ids("red pha"); !reflect.DeepEqual(got, []string{"2"}) {
 		t.Fatalf("prefix last word: ids = %v, want [2]", got)
+	}
+}
+
+// Filters run after the top completions are picked, so a filtered single-term
+// search must widen to the whole prefix bucket when those leave the page short.
+func TestSingleTermFilterWidensPrefix(t *testing.T) {
+	old := SingleTermMaxPrefixTokens
+	SingleTermMaxPrefixTokens = 2
+	t.Cleanup(func() { SingleTermMaxPrefixTokens = old })
+
+	docs := []map[string]interface{}{
+		{"id": "1", "title": "apple", "year": 2023},
+		{"id": "2", "title": "apple", "year": 2023},
+		{"id": "3", "title": "apple apricot", "year": 2022},
+		{"id": "4", "title": "apply", "year": 2023},
+		{"id": "5", "title": "apply", "year": 2023},
+		{"id": "6", "title": "apricot", "year": 2024},
+		{"id": "7", "title": "apex", "year": 2022},
+		{"id": "8", "title": "ap", "year": 2022},
+		{"id": "9", "title": "banana", "year": 2021},
+	}
+	year := func(y int) map[string][]interface{} {
+		return map[string][]interface{}{"year": {y}}
+	}
+	tests := []struct {
+		name       string
+		resultSize int
+		filters    map[string][]interface{}
+		want       []string
+	}{
+		{"top completions all filtered out", 10, year(2024), []string{"6"}},
+		{"partial page is filled without duplicates", 10, year(2022), []string{"3", "7", "8"}},
+		{"full page is not widened", 2, year(2022), []string{"3", "8"}},
+		{"no completion passes the filter", 10, year(2021), nil},
+		{"unfiltered search keeps the cap", 10, nil, []string{"1", "2", "3", "4", "5", "8"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			se := NewSearchEngine([]string{"title"}, nil, map[string]bool{"year": true}, tt.resultSize)
+			se.Index(docs)
+			res, err := se.Search(context.Background(), "ap", tt.filters)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertIDs(t, res.Docs, tt.want...)
+			if tt.filters["year"] != nil && len(res.Docs) == 3 && res.Docs[0].ID != "8" {
+				t.Fatalf("exact match must stay first, got %s", res.Docs[0].ID)
+			}
+		})
 	}
 }

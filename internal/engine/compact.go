@@ -9,7 +9,7 @@ import (
 // CompactStats reports what a Compact call reclaimed.
 type CompactStats struct {
 	ActiveDocuments int // live docs, unchanged by Compact
-	RemovedVersions int // tombstoned versions dropped from postings and bitsets
+	RemovedVersions int // versions replaced or deleted since the last Compact
 }
 
 // compactBatchSize bounds how many docs are tokenized ahead of insertion, so
@@ -19,10 +19,11 @@ const compactBatchSize = 8192
 // compactBeforeSwap is a test hook run after the rebuild, before the swap.
 var compactBeforeSwap func()
 
-// Compact rebuilds every derived structure from the live documents, dropping
-// tombstoned versions: postings, filter bits, prefix and fuzzy entries, and
-// terms no live doc uses any more. Internal IDs are reassigned densely in
-// their old order; external IDs and stored docs are unchanged.
+// Compact rebuilds every derived structure from the live documents. Updates and
+// deletes already erase old versions; the rebuild reclaims what they leave behind:
+// map memory Go never shrinks, bitsets sized by retired internal IDs, and prefix
+// buckets that were full when a term arrived. Internal IDs are reassigned densely
+// in their old order; external IDs and stored docs are unchanged.
 //
 // Writes (upsert, delete) wait until Compact returns, so none are lost.
 // Searches keep running on the old structures throughout; they only pause for
@@ -34,7 +35,7 @@ func (se *SearchEngine) Compact() CompactStats {
 	// With writeMu held nothing mutates the maps below, so after this snapshot
 	// they can be read without se.mu while searches go on.
 	se.mu.RLock()
-	removed := len(se.DocDeleted)
+	removed := se.retiredIDsLocked()
 	ids := make([]uint32, 0, len(se.Documents))
 	for id := range se.Documents {
 		ids = append(ids, id)
@@ -88,7 +89,6 @@ func (se *SearchEngine) Compact() CompactStats {
 
 	se.mu.Lock()
 	se.DataMap = fresh.DataMap
-	se.DocDeleted = fresh.DocDeleted
 	se.ExternalToInternal = fresh.ExternalToInternal
 	se.InternalToExternal = fresh.InternalToExternal
 	se.nextInternalID = fresh.nextInternalID

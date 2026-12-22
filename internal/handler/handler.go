@@ -186,6 +186,7 @@ func errJSON(w http.ResponseWriter, statusCode int, err error) {
 func decodeJSON(w http.ResponseWriter, r *http.Request, limit int64, dst interface{}) error {
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	dec := json.NewDecoder(r.Body)
+	dec.UseNumber() // float64 would round ids above 2^53
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		return fmt.Errorf("invalid JSON payload: %w", err)
@@ -193,6 +194,19 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, limit int64, dst interfa
 	var extra struct{}
 	if err := dec.Decode(&extra); err != io.EOF {
 		return errors.New("invalid JSON payload: multiple JSON values")
+	}
+	return nil
+}
+
+// unmarshalUseNumber is json.Unmarshal that keeps numbers exact.
+func unmarshalUseNumber(raw []byte, dst interface{}) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("unexpected data after the JSON value")
 	}
 	return nil
 }
@@ -355,7 +369,7 @@ func (ht *HTTP) ListIndexes(w http.ResponseWriter, r *http.Request) {
 			FieldWeights:    stats.FieldWeights,
 			Filters:         filters,
 			ResultCount:     stats.ResultSize,
-			DeletedVersions: stats.TombstonedVersions,
+			DeletedVersions: stats.RetiredVersions,
 		})
 	}
 
@@ -545,7 +559,7 @@ type CompactIndexResponse struct {
 	DurationMs      int64  `json:"durationMs"`
 }
 
-// CompactIndex drops deleted and superseded document versions from an index.
+// CompactIndex rebuilds an index to reclaim memory left by updates and deletes.
 // POST /compact-index?indexName=...
 //
 // Searches keep running during the rebuild; document writes to this index
@@ -630,7 +644,7 @@ func (ht *HTTP) AddToIndex(w http.ResponseWriter, r *http.Request) {
 
 	// try JSON first
 	var docs []map[string]interface{}
-	if err := json.Unmarshal(raw, &docs); err != nil {
+	if err := unmarshalUseNumber(raw, &docs); err != nil {
 		// not JSON → try CSV
 		rdr := csv.NewReader(bytes.NewReader(raw))
 		rows, err2 := rdr.ReadAll()
@@ -745,7 +759,7 @@ func (ht *HTTP) AddOrUpdateDocument(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-// DeleteDocument deletes (tombstones) a single document by external ID.
+// DeleteDocument deletes a single document by external ID.
 // Endpoint suggestion: DELETE /document?indexName=...&id=...
 func (ht *HTTP) DeleteDocument(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodDelete {

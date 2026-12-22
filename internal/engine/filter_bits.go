@@ -12,6 +12,13 @@ func filterBitSet(bits []uint64, id uint32) []uint64 {
 	return bits
 }
 
+// filterBitClear clears the bit for id; ids beyond the bitset are already clear.
+func filterBitClear(bits []uint64, id uint32) {
+	if word := id >> 6; uint32(len(bits)) > word {
+		bits[word] &^= 1 << (id & 63)
+	}
+}
+
 func filterBitTest(bits []uint64, id uint32) bool {
 	word := id >> 6
 	return uint32(len(bits)) > word && bits[word]&(1<<(id&63)) != 0

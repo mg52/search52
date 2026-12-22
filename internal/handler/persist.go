@@ -303,7 +303,9 @@ func readJSONFile(path string, dst interface{}) error {
 		return err
 	}
 	defer f.Close()
-	return json.NewDecoder(bufio.NewReader(f)).Decode(dst)
+	dec := json.NewDecoder(bufio.NewReader(f))
+	dec.UseNumber()
+	return dec.Decode(dst)
 }
 
 func statusForFileErr(err error) int {

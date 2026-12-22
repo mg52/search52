@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -60,7 +61,7 @@ func setCompactHook(t *testing.T, fn func()) {
 	t.Cleanup(func() { compactBeforeSwap = nil })
 }
 
-func TestCompact_NoTombstonesIsNoop(t *testing.T) {
+func TestCompact_NothingRetiredIsNoop(t *testing.T) {
 	se := newCompactEngine()
 	se.Index([]map[string]interface{}{
 		{"id": "1", "title": "red apple", "cat": "fruit"},
@@ -121,7 +122,7 @@ func TestCompact_DropsDeletedAndSupersededVersions(t *testing.T) {
 		t.Fatalf("stats = %+v, want 4 active / 3 removed", stats)
 	}
 	st := se.Stats()
-	if st.TombstonedVersions != 0 || st.ActiveDocuments != 4 || st.StoredDocuments != 4 {
+	if st.RetiredVersions != 0 || st.ActiveDocuments != 4 || st.StoredDocuments != 4 {
 		t.Fatalf("Stats after compact = %+v", st)
 	}
 	for i, q := range queries {
@@ -166,8 +167,16 @@ func TestCompact_RemovesDeadTerms(t *testing.T) {
 	mustUpsert(t, se, map[string]interface{}{"id": "1", "title": "horse stripes", "cat": "animal"})
 	se.DeleteDocument("2")
 
+	assertNoDeadTerms(t, se) // updates and deletes drop them right away
 	se.Compact()
+	assertNoDeadTerms(t, se)
+	if bits := se.FilterBits["cat:arctic"]; len(bits) != 0 {
+		t.Errorf("filter bits for deleted-only value still present: %v", bits)
+	}
+}
 
+func assertNoDeadTerms(t *testing.T, se *SearchEngine) {
+	t.Helper()
 	for _, dead := range []string{"zebra", "lonely", "walrus"} {
 		if _, ok := se.DataMap[dead]; ok {
 			t.Errorf("DataMap still has %q", dead)
@@ -186,9 +195,6 @@ func TestCompact_RemovesDeadTerms(t *testing.T) {
 	if got := se.Symspell.FuzzySearch("zebr", 0); len(got) != 0 {
 		t.Errorf("SymSpell still suggests %v for zebr", got)
 	}
-	if bits := se.FilterBits["cat:arctic"]; len(bits) != 0 {
-		t.Errorf("filter bits for deleted-only value still present: %v", bits)
-	}
 	if got := searchIDs(t, se, "zeb", nil); len(got) != 0 {
 		t.Errorf("prefix of dead term still matches %v", got)
 	}
@@ -197,9 +203,8 @@ func TestCompact_RemovesDeadTerms(t *testing.T) {
 	}
 }
 
-// Updates leave old postings behind, which inflate a term's frequency until
-// compaction; afterwards ranking reflects live documents only.
-func TestCompact_FixesFrequencyRanking(t *testing.T) {
+// Updates erase old postings, so a term's frequency counts live documents only.
+func TestUpdate_KeepsFrequencyRanking(t *testing.T) {
 	old := SingleTermMaxPrefixTokens
 	SingleTermMaxPrefixTokens = 1
 	t.Cleanup(func() { SingleTermMaxPrefixTokens = old })
@@ -211,16 +216,17 @@ func TestCompact_FixesFrequencyRanking(t *testing.T) {
 		{"id": "p2", "title": "apricot"},
 		{"id": "p3", "title": "apricot"},
 	})
-	for i := 0; i < 5; i++ { // one live apple doc, six apple postings
+	for i := 0; i < 5; i++ {
 		mustUpsert(t, se, map[string]interface{}{"id": "a", "title": fmt.Sprintf("apple v%d", i)})
 	}
 
-	if got := searchIDs(t, se, "ap", nil); !reflect.DeepEqual(got, []string{"a"}) {
-		t.Fatalf("before compact: ids = %v, want inflated apple [a]", got)
+	want := []string{"p1", "p2", "p3"}
+	if got := searchIDs(t, se, "ap", nil); !reflect.DeepEqual(got, want) {
+		t.Fatalf("before compact: ids = %v, want %v", got, want)
 	}
 	se.Compact()
-	if got := searchIDs(t, se, "ap", nil); !reflect.DeepEqual(got, []string{"p1", "p2", "p3"}) {
-		t.Fatalf("after compact: ids = %v, want apricot docs", got)
+	if got := searchIDs(t, se, "ap", nil); !reflect.DeepEqual(got, want) {
+		t.Fatalf("after compact: ids = %v, want %v", got, want)
 	}
 }
 
@@ -355,11 +361,12 @@ func TestCompact_WritesWaitSearchesContinue(t *testing.T) {
 	if got := searchIDs(t, se, "fresh", nil); !reflect.DeepEqual(got, []string{"new"}) {
 		t.Fatalf("write made during compact lost: %v", got)
 	}
-	if got := searchIDs(t, se, "number100", nil); len(got) != 0 {
+	// The term is gone, so the query may return fuzzy neighbours, never doc 100.
+	if got := searchIDs(t, se, "number100", nil); slices.Contains(got, "100") {
 		t.Fatalf("delete made during compact lost: %v", got)
 	}
-	if st := se.Stats(); st.ActiveDocuments != 150 || st.TombstonedVersions != 1 {
-		t.Fatalf("Stats = %+v, want 150 active, 1 tombstone (the late delete)", st)
+	if st := se.Stats(); st.ActiveDocuments != 150 || st.RetiredVersions != 1 {
+		t.Fatalf("Stats = %+v, want 150 active, 1 retired (the late delete)", st)
 	}
 }
 
@@ -454,7 +461,7 @@ func TestCompact_ConcurrentStress(t *testing.T) {
 	if !reflect.DeepEqual(got, model) {
 		t.Fatalf("final docs differ from model: %d vs %d docs", len(got), len(model))
 	}
-	if st := se.Stats(); st.TombstonedVersions != 0 || st.ActiveDocuments != len(model) {
+	if st := se.Stats(); st.RetiredVersions != 0 || st.ActiveDocuments != len(model) {
 		t.Fatalf("Stats = %+v", st)
 	}
 	for id, title := range model {
